@@ -250,6 +250,7 @@ impl UpstreamClient for FakeUpstream {
                 retry_hint: None,
                 status: axum::http::StatusCode::OK,
                 body: Box::pin(futures_util::stream::iter([
+                    Ok(Bytes::from_static(b"event: codex.rate_limits\ndata: {\"rate_limits\":{\"primary\":{\"used_percent\":42,\"window_minutes\":300,\"reset_at\":2100000000}}}\n\n")),
                     Ok(Bytes::from_static(
                         b"event: response.created\ndata: {\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\"}}\n\n",
                     )),
@@ -4055,6 +4056,7 @@ async fn chat_completions_route_streams_codex_usage_to_account_stats() {
 
     assert_eq!(status, 200);
     let account = &body["providers"]["codex"]["accounts"][0];
+    assert_eq!(account["quota"]["windows"]["5h"]["usedPct"], 42.0);
     assert_eq!(account["totalSuccesses"], 1);
     assert_eq!(account["totalInputTokens"], 1);
     assert_eq!(account["totalOutputTokens"], 1);

@@ -3583,3 +3583,29 @@ async fn an_antigravity_refresh_keeps_the_stored_project() {
         .expect("load");
     assert_eq!(on_disk[0].project_id.as_deref(), Some("cloud-code-project"));
 }
+
+#[test]
+fn codex_quota_never_changes_priority_ties() {
+    let tmp = tempdir().unwrap();
+    let mut manager = refreshing_codex_manager(tmp.path());
+    add_codex_sibling(tmp.path(), "alice@example.com");
+    manager.load().unwrap();
+    manager.record_quota(
+        "bob@example.com",
+        weekly("2026-10-28T09:00:00Z", in_days(1)),
+    );
+    assert_eq!(served(&mut manager, 1), ["alice@example.com"]);
+}
+
+#[test]
+fn codex_poll_skips_reauth_and_disabled_credentials() {
+    let tmp = tempdir().unwrap();
+    let mut manager = refreshing_codex_manager(tmp.path());
+    add_codex_sibling(tmp.path(), "alice@example.com");
+    manager.load().unwrap();
+    assert_eq!(manager.quota_candidates(900, 1_900_000_000).len(), 2);
+    manager.record_refresh_exhausted("alice@example.com", "invalid");
+    manager.disable("bob@example.com").unwrap();
+    assert!(manager.quota_candidates(900, 1_900_000_000).is_empty());
+    assert_eq!(record(&mut manager, "alice@example.com")["reauth"], true);
+}

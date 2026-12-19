@@ -209,7 +209,9 @@ impl Connection {
             };
             let req = handshake(target, state, headers, body, &account)?;
             let status = match timeout(silence, connect_async(req)).await {
-                Ok(Ok((upstream, _))) => {
+                Ok(Ok((upstream, response))) => {
+                    let quota = crate::quota::codex_headers(response.headers(), &super::now_iso());
+                    super::record_provider_quota(state, &provider, &account, quota).await;
                     return Ok(Self {
                         upstream,
                         account,
@@ -217,7 +219,11 @@ impl Connection {
                         pending: None,
                     });
                 }
-                Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => response.status(),
+                Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+                    let quota = crate::quota::codex_headers(response.headers(), &super::now_iso());
+                    super::record_provider_quota(state, &provider, &account, quota).await;
+                    response.status()
+                }
                 _ => StatusCode::BAD_GATEWAY,
             };
             super::record_model_failure(
@@ -255,10 +261,15 @@ impl Connection {
     }
 
     async fn observe(&mut self, state: &AppState, text: &str) -> Result<(), AppError> {
+        let event: Value = serde_json::from_str(text).map_err(|_| disconnected())?;
+        if event["type"] == "codex.rate_limits" {
+            let quota = crate::quota::codex_event("", &event, &super::now_iso());
+            super::record_provider_quota(state, &ProviderId::codex(), &self.account, quota).await;
+            return Ok(());
+        }
         let Some(model) = self.pending.as_ref() else {
             return Ok(());
         };
-        let event: Value = serde_json::from_str(text).map_err(|_| disconnected())?;
         match event["type"].as_str() {
             Some("response.completed" | "response.incomplete" | "response.done") => {
                 record_provider_success(

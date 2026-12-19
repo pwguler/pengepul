@@ -41,8 +41,7 @@ use crate::streaming::{
     AnthropicStreamState, AntigravityChunkState, ChatStreamState, ResponsesStreamState,
     anthropic_sse_to_chat, anthropic_sse_to_responses, chat_sse_to_anthropic,
     chat_sse_to_responses, cut_chat_stream, drain_complete_sse_events, finish_chat_stream,
-    finish_sse_events, responses_sse_to_anthropic, responses_sse_to_chat, responses_sse_to_payload,
-    sse,
+    finish_sse_events, responses_sse_to_anthropic, responses_sse_to_chat, sse,
 };
 use crate::threads::{Stored, StreamingReply, ThreadLedger, Turn};
 use crate::tokens::{Peak, load_peak, save_peak};
@@ -930,6 +929,7 @@ fn warn_unknown_priority_accounts(provider_id: &str, manager: &AccountManager) {
 /// this list has no quota source the relay knows, and is never polled.
 #[derive(Clone, Copy)]
 enum QuotaSource {
+    CodexUsage,
     AnthropicUsage,
     OpenCodeUsage,
     CommandCodeBilling,
@@ -965,7 +965,8 @@ fn quota_source(provider: &ProviderId, config: &Config) -> Option<QuotaSource> {
                 None
             }
         }
-        ProviderKind::Codex | ProviderKind::Grok | ProviderKind::Antigravity => None,
+        ProviderKind::Codex => Some(QuotaSource::CodexUsage),
+        ProviderKind::Grok | ProviderKind::Antigravity => None,
     }
 }
 
@@ -992,6 +993,17 @@ async fn poll_quota_snapshot(
     let source = quota_source(provider, config)?;
     let observed_at = now_iso();
     match source {
+        QuotaSource::CodexUsage => {
+            let body = send_get(
+                client.clone(),
+                format!("{CODEX_BASE_URL}/wham/usage"),
+                codex_headers(account, false, config),
+                QUOTA_POLL_TIMEOUT_MS,
+            )
+            .await
+            .ok()?;
+            quota::codex_usage(&body, &observed_at)
+        }
         QuotaSource::AnthropicUsage => {
             let body = send_get(
                 client.clone(),
@@ -1074,8 +1086,11 @@ async fn poll_quota(
             // its quota does, and a poll with a dead token answers 401.
             let account = {
                 let mut guard = manager.lock().await;
-                if let Err(error) = guard.refresh_if_due(&email).await {
-                    tracing::debug!(provider = %provider, account = %email, error = %error,
+                if !guard.quota_due(&email, fresh_seconds, unix_now_seconds()) {
+                    continue;
+                }
+                if !matches!(guard.refresh_if_due(&email).await, Ok(true)) {
+                    tracing::debug!(provider = %provider,
                         "quota poll could not refresh the account");
                     continue;
                 }
@@ -1086,11 +1101,11 @@ async fn poll_quota(
             };
             if let Some(snapshot) = poll_quota_snapshot(&client, &provider, &config, &account).await
             {
-                tracing::debug!(provider = %provider, account = %email,
+                tracing::debug!(provider = %provider,
                     source = %snapshot.source, "quota polled");
                 manager.lock().await.record_quota(&email, snapshot);
             } else {
-                tracing::debug!(provider = %provider, account = %email,
+                tracing::debug!(provider = %provider,
                     "quota poll returned nothing usable");
             }
         }
@@ -3848,7 +3863,6 @@ async fn record_provider_quota(
     // log. A window that moved is what an operator correlates with a 429.
     tracing::debug!(
         provider = %provider,
-        account = %account.token.email,
         source = %quota.source,
         windows = %quota
             .windows
@@ -4203,6 +4217,23 @@ fn sse_upstream_response(
         })
 }
 
+async fn observe_codex_quota(accounting: Option<&StreamAccounting>, event: &str, raw: &str) {
+    let Some(a) = accounting else {
+        return;
+    };
+    if a.provider.kind != ProviderKind::Codex
+        || !(event == "codex.rate_limits"
+            || (event == "message" && raw.contains("codex.rate_limits")))
+    {
+        return;
+    }
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let quota = quota::codex_event(event, &data, &now_iso());
+    record_provider_quota(&a.state, &a.provider, &a.account, quota).await;
+}
+
 /// Everything one SSE translation carries from event to event: the
 /// per-dialect stream states, the usage it accumulates, and the refusal
 /// bookkeeping. One value rather than eight locals, so the streaming loop
@@ -4317,6 +4348,7 @@ fn transformed_sse_stream(
                 }
             };
             for (event, raw) in events {
+                observe_codex_quota(accounting.as_ref(), &event, &raw).await;
                 for chunk in translated_sse_event(
                     &mut states,
                     &provider,
@@ -4339,6 +4371,7 @@ fn transformed_sse_stream(
             }
         };
         for (event, raw) in events {
+            observe_codex_quota(accounting.as_ref(), &event, &raw).await;
             for chunk in translated_sse_event(
                 &mut states,
                 &provider,
@@ -4972,6 +5005,14 @@ fn build_upstream_request(
     request
 }
 
+fn response_quota(url: &str, headers: &HeaderMap) -> Option<QuotaSnapshot> {
+    if url == format!("{CODEX_BASE_URL}{CODEX_RESPONSES_PATH}") {
+        quota::codex_headers(headers, &now_iso())
+    } else {
+        quota::anthropic_headers(headers, &now_iso())
+    }
+}
+
 async fn send_json(
     client: reqwest::Client,
     url: String,
@@ -5002,10 +5043,18 @@ async fn send_json_ref(
         .await?;
     let mut status = StatusCode::from_u16(response.status().as_u16())?;
     let headers = response.headers().clone();
-    let quota = quota::anthropic_headers(&headers, &now_iso());
+    let mut quota = response_quota(&url, &headers);
     let retry_hint = retry_hint_from(&headers, SystemTime::now());
     let bytes = response.bytes().await?;
-    let body = decode_upstream_body(&headers, &bytes, &model);
+    let codex = url == format!("{CODEX_BASE_URL}{CODEX_RESPONSES_PATH}");
+    let body = decode_upstream_body(&headers, &bytes, &model, |name, event| {
+        if codex
+            && (name == "codex.rate_limits" || event["type"] == "codex.rate_limits")
+            && let Some(snapshot) = quota::codex_event(name, event, &now_iso())
+        {
+            quota = Some(snapshot);
+        }
+    });
     if status.is_success() && is_decoded_upstream_error(&body) {
         status = StatusCode::BAD_GATEWAY;
     }
@@ -5080,7 +5129,7 @@ async fn send_stream_ref(
     .await
     .map_err(|_| silence_error(silence))??;
     let status = StatusCode::from_u16(response.status().as_u16())?;
-    let quota = quota::anthropic_headers(response.headers(), &now_iso());
+    let quota = response_quota(&url, response.headers());
     if status.is_success() {
         tracing::debug!(%url, status = status.as_u16(), "upstream stream opened");
     } else {
@@ -5344,19 +5393,26 @@ async fn antigravity_stream_error(
     ))
 }
 
-fn decode_upstream_body(headers: &HeaderMap, bytes: &[u8], model: &str) -> Value {
+fn decode_upstream_body(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    model: &str,
+    observe: impl FnMut(&str, &Value),
+) -> Value {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     if is_event_stream_content_type(content_type) || looks_like_event_stream_body(bytes) {
-        return responses_sse_to_payload(&[bytes], model).unwrap_or_else(|error| {
-            json!({
-                "error": {
-                    "message": format!("failed to parse upstream event stream: {error}")
-                }
-            })
-        });
+        return crate::streaming::observe_responses_sse(&[bytes], model, observe).unwrap_or_else(
+            |error| {
+                json!({
+                    "error": {
+                        "message": format!("failed to parse upstream event stream: {error}")
+                    }
+                })
+            },
+        );
     }
 
     serde_json::from_slice(bytes).unwrap_or_else(|_| {
@@ -5794,6 +5850,22 @@ mod tests {
     }
 
     #[test]
+    fn codex_buffered_quota_reads_named_events_and_headers_only_from_codex() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        headers.insert("x-codex-primary-used-percent", "37".parse().unwrap());
+        assert!(super::response_quota("https://example.org/responses", &headers).is_none());
+        let url = format!("{}{}", super::CODEX_BASE_URL, super::CODEX_RESPONSES_PATH);
+        let mut quota = super::response_quota(&url, &headers).unwrap();
+        assert_eq!(quota.to_json()["windows"]["5h"]["usedPct"], 37.);
+        let data=b"event: codex.rate_limits\ndata: {\"rate_limits\":{\"primary\":{\"used_percent\":17,\"window_minutes\":10080}}}\n\n";
+        decode_upstream_body(&headers, data, "test", |name, event| {
+            quota = crate::quota::codex_event(name, event, &super::now_iso()).unwrap();
+        });
+        assert_eq!(quota.to_json()["windows"]["week"]["usedPct"], 17.);
+    }
+
+    #[test]
     fn decode_upstream_body_drains_event_stream_payloads() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -5811,6 +5883,7 @@ mod tests {
             )
             .as_bytes(),
             "gpt-5.4",
+            |_,_| {},
         );
 
         assert_eq!(body["id"], "resp_1");
@@ -5835,6 +5908,7 @@ mod tests {
             )
             .as_bytes(),
             "gpt-5.4",
+            |_,_| {},
         );
 
         assert_eq!(body["id"], "resp_1");
@@ -5857,6 +5931,7 @@ mod tests {
             )
             .as_bytes(),
             "gpt-5.4",
+            |_, _| {},
         );
 
         assert!(is_decoded_upstream_error(&body));

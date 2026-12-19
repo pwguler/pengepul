@@ -29,12 +29,12 @@ pub const WINDOW_WEEK: &str = "week";
 pub const WINDOW_MONTH: &str = "month";
 
 /// The providers this feature covers, and nothing else. A pool outside this
-/// list carries no `quota` field and prints no bar rows.
+/// list prints no bar rows.
 #[must_use]
 pub fn quota_windows(provider: &str) -> &'static [&'static str] {
     match provider {
         // Claude Code shows two windows and no monthly one.
-        "anthropic" => &[WINDOW_5H, WINDOW_WEEK],
+        "anthropic" | "codex" => &[WINDOW_5H, WINDOW_WEEK],
         "commandcode" | "opencode" => &[WINDOW_5H, WINDOW_WEEK, WINDOW_MONTH],
         _ => &[],
     }
@@ -63,7 +63,7 @@ pub struct QuotaWindow {
 /// the call that produced it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaSnapshot {
-    /// `headers`, `usage-api` or `billing`.
+    /// `headers`, `codex.rate_limits`, `usage-api` or `billing`.
     pub source: String,
     /// When the relay observed it, RFC 3339 UTC.
     #[serde(rename = "observedAt")]
@@ -108,6 +108,88 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
     header(headers, name)?.parse().ok()
+}
+
+// The primary window can be a week on plans with only one limit.
+// Map by duration and ignore unfamiliar windows instead of guessing.
+fn codex_window(
+    snapshot: &mut QuotaSnapshot,
+    seconds: Option<i64>,
+    used: Option<f64>,
+    reset: Option<i64>,
+    after: Option<i64>,
+) {
+    let name = match seconds {
+        Some(18_000) => WINDOW_5H,
+        Some(604_800) => WINDOW_WEEK,
+        _ => return,
+    };
+    let Some(used_pct) = used.filter(|n| n.is_finite() && *n >= 0.) else {
+        return;
+    };
+    let resets_at = reset.or_else(|| observed_epoch(snapshot)?.checked_add(after?));
+    snapshot.windows.insert(
+        name.into(),
+        QuotaWindow {
+            used_pct,
+            resets_at,
+            status: None,
+        },
+    );
+}
+
+pub(crate) fn codex_headers(headers: &HeaderMap, observed_at: &str) -> Option<QuotaSnapshot> {
+    let mut snapshot = QuotaSnapshot::new("headers", observed_at);
+    for slot in ["primary", "secondary"] {
+        let read = |key: &str| header(headers, &format!("x-codex-{slot}-{key}"));
+        let minutes = read("window-minutes").and_then(|s| s.parse::<i64>().ok());
+        codex_window(
+            &mut snapshot,
+            minutes.and_then(|m| m.checked_mul(60)),
+            read("used-percent").and_then(|s| s.parse().ok()),
+            read("reset-at").and_then(|s| s.parse().ok()),
+            read("reset-after-seconds").and_then(|s| s.parse().ok()),
+        );
+    }
+    (!snapshot.is_empty()).then_some(snapshot)
+}
+
+pub(crate) fn codex_usage(body: &Value, observed_at: &str) -> Option<QuotaSnapshot> {
+    let limits = &body["rate_limit"];
+    codex_limits(
+        "usage-api",
+        observed_at,
+        [&limits["primary_window"], &limits["secondary_window"]],
+    )
+}
+
+pub(crate) fn codex_event(name: &str, event: &Value, observed_at: &str) -> Option<QuotaSnapshot> {
+    if event.get("type").and_then(Value::as_str).unwrap_or(name) != "codex.rate_limits" {
+        return None;
+    }
+    let limits = &event["rate_limits"];
+    codex_limits(
+        "codex.rate_limits",
+        observed_at,
+        [&limits["primary"], &limits["secondary"]],
+    )
+}
+
+fn codex_limits(source: &str, observed_at: &str, windows: [&Value; 2]) -> Option<QuotaSnapshot> {
+    let mut snapshot = QuotaSnapshot::new(source, observed_at);
+    for w in windows {
+        let seconds = w["limit_window_seconds"]
+            .as_i64()
+            .or_else(|| w["window_minutes"].as_i64()?.checked_mul(60));
+        codex_window(
+            &mut snapshot,
+            seconds,
+            w["used_percent"].as_f64(),
+            w["reset_at"].as_i64().or_else(|| w["resets_at"].as_i64()),
+            w["reset_after_seconds"].as_i64(),
+        );
+    }
+    (!snapshot.is_empty()).then_some(snapshot)
 }
 
 /// Anthropic's undocumented `anthropic-ratelimit-unified-*` response headers,
@@ -549,6 +631,35 @@ mod tests {
     }
 
     #[test]
+    fn codex_uses_duration_not_position_and_handles_missing_data() {
+        let now = "2026-12-19T14:00:00Z";
+        let payload = json!({"rate_limit":{"primary_window":{"limit_window_seconds":604_800,"used_percent":56,"reset_at":1_900_000_000},"secondary_window":null}});
+        let snapshot = super::codex_usage(&payload, now).unwrap();
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[WINDOW_WEEK].used_pct, 56.);
+        assert_eq!(snapshot.windows[WINDOW_WEEK].resets_at, Some(1_900_000_000));
+        let event = json!({"type":"codex.rate_limits","rate_limits":{"primary":{"window_minutes":300,"used_percent":0,"reset_after_seconds":60},"secondary":{"window_minutes":10080,"used_percent":100,"reset_at":1_900_000_000}}});
+        let snap = super::codex_event("message", &event, now).unwrap();
+        assert_eq!(
+            snap.windows[WINDOW_5H].resets_at,
+            super::observed_epoch(&snap).map(|t| t + 60)
+        );
+        assert!(limited(&snap.windows[WINDOW_WEEK]));
+        let bad = json!({"type":"codex.rate_limits","rate_limits":{"primary":{"window_minutes":60,"used_percent":85},"secondary":{"window_minutes":300}}});
+        assert!(super::codex_event("message", &bad, now).is_none());
+        let hdr = headers(&[
+            ("x-codex-primary-window-minutes", "10080"),
+            ("x-codex-primary-used-percent", "56"),
+            ("x-codex-primary-reset-at", "1900000000"),
+            ("x-codex-secondary-window-minutes", "300"),
+            ("x-codex-secondary-used-percent", "NaN"),
+        ]);
+        assert_eq!(
+            super::codex_headers(&hdr, now).unwrap().windows,
+            snapshot.windows
+        );
+    }
+    #[test]
     fn every_provider_covers_the_windows_it_reports() {
         assert_eq!(quota_windows("anthropic"), &[WINDOW_5H, WINDOW_WEEK]);
         assert_eq!(
@@ -559,7 +670,7 @@ mod tests {
             quota_windows("opencode"),
             &[WINDOW_5H, WINDOW_WEEK, WINDOW_MONTH]
         );
-        assert!(quota_windows("codex").is_empty());
+        assert_eq!(quota_windows("codex"), &[WINDOW_5H, WINDOW_WEEK]);
         assert!(quota_windows("groq").is_empty());
     }
 

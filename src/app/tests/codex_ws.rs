@@ -57,17 +57,7 @@ async fn check_socket(profile: bool) {
         .insert("session-id", "session-a".parse().unwrap());
     req.headers_mut()
         .insert("thread-id", "thread-a".parse().unwrap());
-    let (mut invalid, _) = connect_async(req.clone()).await.unwrap();
-    let other =
-        json!({"type":"response.create", "model":"anthropic/claude-sonnet-4-6", "input":[]});
-    invalid
-        .send(Message::text(other.to_string()))
-        .await
-        .unwrap();
-    let rejected = invalid.next().await.unwrap().unwrap();
-    let error: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
-    assert_eq!(error["type"], "error");
-    assert_eq!(error["status"], 400);
+    reject_other_provider(req.clone()).await;
     let (mut client, _) = connect_async(req).await.unwrap();
     let server = tokio::spawn(async move {
         let (tcp, _) = vendor.accept().await.unwrap();
@@ -94,6 +84,9 @@ async fn check_socket(profile: bool) {
             if n == 2 {
                 assert_eq!(body["previous_response_id"], "resp_1");
             }
+            if n == 1 {
+                upstream.send(Message::text(json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":28,"window_minutes":10080,"resets_at":2_100_000_000}}}).to_string())).await.unwrap();
+            }
             let done = json!({"type":"response.completed","response":{"id":format!("resp_{n}"),"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":2}}});
             upstream
                 .send(Message::text(done.to_string()))
@@ -110,6 +103,11 @@ async fn check_socket(profile: bool) {
             body["previous_response_id"] = json!("resp_1");
         }
         client.send(Message::text(body.to_string())).await.unwrap();
+        if n == 1 {
+            let event = client.next().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+            assert_eq!(event["type"], "codex.rate_limits");
+        }
         let msg = tokio::time::timeout(std::time::Duration::from_secs(4), client.next())
             .await
             .unwrap()
@@ -128,6 +126,7 @@ async fn check_socket(profile: bool) {
         .unwrap();
     assert!(matches!(close, Some(Ok(Message::Close(_))) | None));
     let snapshots = state.account_managers.codex.lock().await.snapshots();
+    assert_eq!(snapshots[0]["quota"]["windows"]["week"]["usedPct"], 28.0);
     assert_eq!(snapshots[0]["totalCacheReadInputTokens"], 240);
     assert_eq!(snapshots[0]["totalInputTokens"], 60);
     relay.abort();
@@ -235,4 +234,18 @@ fn compressed_responses_are_limited_after_decoding() {
             .status,
         StatusCode::BAD_REQUEST
     );
+}
+
+async fn reject_other_provider(req: Request) {
+    let (mut invalid, _) = connect_async(req).await.unwrap();
+    let other =
+        json!({"type":"response.create", "model":"anthropic/claude-sonnet-4-6", "input":[]});
+    invalid
+        .send(Message::text(other.to_string()))
+        .await
+        .unwrap();
+    let rejected = invalid.next().await.unwrap().unwrap();
+    let error: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["status"], 400);
 }

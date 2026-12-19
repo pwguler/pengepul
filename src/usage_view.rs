@@ -144,13 +144,15 @@ pub(crate) fn print_accounts(payload: &Value, output: &mut Output, now: f64, ver
         let Some(records) = provider.get("accounts").and_then(Value::as_array) else {
             continue;
         };
-        for account in accounts_in_rotation_order(records, rotation, now) {
+        for account in accounts_in_rotation_order(records, rotation, now, provider_id) {
             let failures = account
                 .get("failureCount")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let state = if is_disabled(account) {
                 "disabled".to_string()
+            } else if account["reauth"] == true {
+                "login required".to_string()
             } else if account
                 .get("available")
                 .and_then(Value::as_bool)
@@ -243,24 +245,29 @@ fn weekly_reset(account: &Value, now: f64) -> Option<i64> {
 /// reset the vendor named (an Account without a current one last), then the Account key (AC-2).
 /// **Round-robin**: the Account key, the order the turn walks (round-robin-rotation AC-9).
 /// Otherwise the page ranks the Accounts against the policy it is showing.
-pub(crate) fn accounts_in_rotation_order(
-    accounts: &[Value],
+fn accounts_in_rotation_order<'a>(
+    accounts: &'a [Value],
     rotation: RotationMode,
     now: f64,
-) -> Vec<&Value> {
+    provider_id: &str,
+) -> Vec<&'a Value> {
     let mut ordered: Vec<&Value> = accounts.iter().collect();
     match rotation {
         RotationMode::Priority => ordered.sort_by(|left, right| {
             priority_of(left)
                 .cmp(&priority_of(right))
-                .then_with(
-                    || match (weekly_reset(left, now), weekly_reset(right, now)) {
-                        (Some(left), Some(right)) => left.cmp(&right),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    },
-                )
+                .then_with(|| {
+                    if provider_id == "codex" {
+                        Ordering::Equal
+                    } else {
+                        match (weekly_reset(left, now), weekly_reset(right, now)) {
+                            (Some(left), Some(right)) => left.cmp(&right),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => Ordering::Equal,
+                        }
+                    }
+                })
                 .then_with(|| email(left).cmp(email(right)))
         }),
         RotationMode::RoundRobin => ordered.sort_by(|left, right| email(left).cmp(email(right))),
@@ -484,7 +491,7 @@ pub(crate) fn print_pool_rich(payload: &Value, output: &mut Output, now: f64, ve
             .get("accounts")
             .and_then(Value::as_array)
             .map_or_else(Vec::new, |records| {
-                accounts_in_rotation_order(records, rotation, now)
+                accounts_in_rotation_order(records, rotation, now, provider_id)
             });
         let count = provider
             .get("account_count")
@@ -498,10 +505,11 @@ pub(crate) fn print_pool_rich(payload: &Value, output: &mut Output, now: f64, ve
         let available = accounts
             .iter()
             .filter(|account| {
-                account
-                    .get("available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
+                account["reauth"] != true
+                    && account
+                        .get("available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
             })
             .count();
 
@@ -936,10 +944,11 @@ fn aggregate_lines(totals: &RelayTotals) -> Vec<String> {
 
 /// One colored account row: email, glyph + state, ok count, share bar.
 pub(crate) fn account_row(account: &Value, pool_total: i64, now: f64) -> String {
-    let is_available = account
-        .get("available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_available = account["reauth"] != true
+        && account
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let until = account
         .get("cooldownUntil")
         .and_then(Value::as_f64)
@@ -951,6 +960,8 @@ pub(crate) fn account_row(account: &Value, pool_total: i64, now: f64) -> String 
         // The operator's hold outranks whatever cooldown it sits beside: it
         // is what keeps the account out (disable-an-account AC-11).
         "disabled".to_string()
+    } else if account["reauth"] == true {
+        "login required".to_string()
     } else if is_available {
         "available".to_string()
     } else if on_cooldown {
