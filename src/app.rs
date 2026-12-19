@@ -95,6 +95,21 @@ pub struct UpstreamRequest {
     pub threading: Threading,
 }
 
+impl UpstreamRequest {
+    fn codex_response_headers(&self, stream: bool) -> BTreeMap<String, String> {
+        let mut headers = codex_headers(&self.account, stream, &self.config);
+        if let Some(session) = self
+            .request_headers
+            .get("x-session-id")
+            .filter(|id| !id.trim().is_empty())
+        {
+            headers.insert("session-id".into(), session.clone());
+            headers.insert("x-client-request-id".into(), session.clone());
+        }
+        headers
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UpstreamJsonResponse {
     pub status: StatusCode,
@@ -453,7 +468,7 @@ impl UpstreamClient for HttpUpstreamClient {
             send_json(
                 client,
                 format!("{CODEX_BASE_URL}{CODEX_RESPONSES_PATH}"),
-                codex_headers(&request.account, stream, &request.config),
+                request.codex_response_headers(stream),
                 request.body,
                 timeout_ms,
             )
@@ -467,7 +482,7 @@ impl UpstreamClient for HttpUpstreamClient {
             send_stream(
                 client,
                 format!("{CODEX_BASE_URL}{CODEX_RESPONSES_PATH}"),
-                codex_headers(&request.account, true, &request.config),
+                request.codex_response_headers(true),
                 request.body,
                 request.config.timeouts.stream_messages_ms,
             )
@@ -6480,6 +6495,32 @@ mod tests {
             assert_eq!(field_of(line, "output"), "7");
             assert_eq!(field_of(line, "provider"), "anthropic");
             assert_eq!(field_of(line, "model"), "claude-sonnet-4-6");
+        }
+    }
+
+    #[test]
+    fn codex_requests_carry_only_the_explicit_pi_session() {
+        let mut request = UpstreamRequest {
+            body: json!({"prompt_cache_key": "cache-only"}),
+            request_headers: BTreeMap::new(),
+            account: generic_account("fixture"),
+            config: Arc::new(test_config(std::path::PathBuf::new())),
+            conversation: "prefix:local-only".into(),
+            threading: super::Threading::Plain,
+        };
+        for session in [None, Some("  "), Some("pi-session")] {
+            if let Some(id) = session {
+                request
+                    .request_headers
+                    .insert("x-session-id".into(), id.into());
+            }
+            for stream in [false, true] {
+                let headers = request.codex_response_headers(stream);
+                let expected = session.filter(|id| !id.trim().is_empty());
+                for name in ["session-id", "x-client-request-id"] {
+                    assert_eq!(headers.get(name).map(String::as_str), expected);
+                }
+            }
         }
     }
 

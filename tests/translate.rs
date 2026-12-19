@@ -268,6 +268,18 @@ fn responses_function_call_round_translates_to_anthropic_messages() {
 }
 
 #[test]
+fn chat_preserves_the_codex_prompt_cache_key() {
+    let out = chat_to_responses_request(&json!({
+        "model": "gpt-6.3-astra",
+        "messages": [{"role": "user", "content": "ping"}],
+        "prompt_cache_key": "pi-session",
+        "prompt_cache_retention": "24h"
+    }));
+    assert_eq!(out["prompt_cache_key"], "pi-session");
+    assert!(out.get("prompt_cache_retention").is_none());
+}
+
+#[test]
 fn chat_request_preserves_responses_web_search_for_codex() {
     let out = chat_to_responses_request(&json!({
         "model": "gpt-5.4",

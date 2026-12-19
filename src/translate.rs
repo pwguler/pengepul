@@ -341,6 +341,13 @@ pub fn chat_to_responses_request(body: &Value) -> Value {
             Value::String(instructions.join("\n\n")),
         );
     }
+    if let Some(key) = body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.trim().is_empty())
+    {
+        out.insert("prompt_cache_key".into(), Value::from(key));
+    }
     copy_if_present(body, &mut out, "stream");
     copy_if_present(body, &mut out, "temperature");
     copy_if_present(body, &mut out, "top_p");
