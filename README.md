@@ -380,17 +380,24 @@ pengepul serve # start the relay (the default with no subcommand)
 pengepul login --provider anthropic # authorize an account in a browser (--provider codex, grok or antigravity for the others)
 pengepul login --provider groq --key $KEY # save a static key for a configured provider
 pengepul login --provider groq --base-url $URL --key $KEY # register a new OpenAI-compatible provider and save its key
-pengepul status # health of the running relay: build, uptime, what each pool can serve
+pengepul launch claude # pick a model interactively
+pengepul launch pi --model codex/gpt-6.3-astra # specify a model when no picker is available
+pengepul status # relay health and counts for all accounts, including disabled accounts
 pengepul accounts # enabled accounts, including cooldown and reauth
 pengepul accounts --all # also show disabled accounts and records without credentials
 pengepul accounts disable|enable <id> # take an account out of its pool, or put it back and clear its cooldown
-pengepul usage # the relay's numbers: 30-day trend, all-time peak, total, requests, tokens
+pengepul usage # 30-day trend and lifetime totals across all accounts
 pengepul update # install the most recent release (--check only reports)
 pengepul config path|show|api-key # show the config path, contents, or a key
 pengepul service install|start|stop|restart|status|uninstall|logs # manage the user service (systemd on Linux, launchd on macOS)
 ```
 
-Run `pengepul <command> --help` for flags. The service is user-scoped, so
+Use `pengepul help accounts disable` or `pengepul accounts disable --help` for the same help.
+Place `--config PATH` before or after the command or subcommand.
+For example, `pengepul --config relay.yaml accounts enable key-1` and
+`pengepul accounts enable key-1 --config relay.yaml` select the same relay.
+The listing options `--all`, `--reload` and `-v` cannot be used with `enable` or `disable`.
+The service is user-scoped, so
 `systemctl status pengepul` will not find it: use `pengepul service status` or add
 `--user`. On SIGTERM or SIGINT (a service stop, or Ctrl-C) the relay takes no new
 connections and gives the requests in flight up to 15 s to finish, then exits.

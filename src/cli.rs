@@ -244,9 +244,10 @@ pub trait CliRuntime {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "pengepul", version, disable_help_subcommand = true)]
+#[command(name = "pengepul", version)]
 struct Args {
-    #[arg(long)]
+    /// config file for relay commands and service installation
+    #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -292,6 +293,7 @@ impl From<AccountsCommand> for AccountToggle {
 
 #[derive(Debug, clap::Args)]
 struct AccountList {
+    /// reload account credentials before listing
     #[arg(long)]
     reload: bool,
     /// show each account's per-model breakdown
@@ -306,17 +308,16 @@ struct AccountList {
 enum Command {
     /// start the API relay
     Serve {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
+        /// listen address for the relay
         #[arg(long)]
         host: Option<String>,
+        /// TCP port for the relay
         #[arg(long)]
         port: Option<u16>,
     },
     /// authorize an upstream account
     Login {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
+        /// provider ID, such as codex or anthropic
         #[arg(long)]
         provider: String,
         /// static API key for a configured OpenAI-compatible provider
@@ -328,44 +329,33 @@ enum Command {
     },
     /// run a coding harness on the relay
     Launch {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
         /// harness to run
         #[arg(value_enum)]
         harness: Harness,
-        /// model the harness runs on; required for pi
+        /// choose a model without the interactive picker (required for non-interactive pi)
         #[arg(long)]
         model: Option<String>,
         /// arguments forwarded to the harness, after `--`
         #[arg(last = true)]
         forwarded: Vec<String>,
     },
-    /// show local server status
-    Status {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
-    },
+    /// show relay health and all account states, including disabled accounts
+    Status,
     /// install the latest release over this binary
     Update {
         /// report the available version without installing it
         #[arg(long)]
         check: bool,
     },
-    /// show enabled accounts, or disable or enable one
-    #[command(args_conflicts_with_subcommands = true)]
+    /// list enabled accounts including cooldown and reauth, or toggle an account
     Accounts {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
         #[command(flatten)]
         options: AccountList,
         #[command(subcommand)]
         action: Option<AccountsCommand>,
     },
-    /// show the last 30 days of token usage
-    Usage {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
-    },
+    /// show 30-day usage and lifetime totals across all accounts
+    Usage,
     /// inspect config
     Config {
         #[command(subcommand)]
@@ -375,11 +365,6 @@ enum Command {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
-    },
-    /// show help for a command
-    Help {
-        #[arg(trailing_var_arg = true)]
-        topic: Vec<String>,
     },
 }
 
@@ -418,14 +403,16 @@ enum ConfigCommand {
 enum ServiceCommand {
     /// install user service
     Install {
-        #[arg(long = "config")]
-        command_config: Option<PathBuf>,
+        /// listen address for the relay
         #[arg(long)]
         host: Option<String>,
+        /// TCP port for the relay
         #[arg(long)]
         port: Option<u16>,
+        /// start the service after installation
         #[arg(long)]
         start: bool,
+        /// enable automatic startup
         #[arg(long)]
         enable: bool,
     },
@@ -477,46 +464,24 @@ pub fn run_with_env(
 
     match parsed_args.command {
         None => serve(root_env, None, None, runtime)?,
-        Some(Command::Serve {
-            command_config,
-            host,
-            port,
-        }) => serve(
-            root_env.with_override(command_config.as_deref()),
-            host,
-            port,
-            runtime,
-        )?,
+        Some(Command::Serve { host, port }) => serve(root_env, host, port, runtime)?,
         Some(Command::Update { check }) => update(check, runtime, &mut output, style)?,
-        Some(Command::Status { command_config }) => {
-            status(
-                root_env.with_override(command_config.as_deref()),
-                runtime,
-                &mut output,
-                style,
-            )?;
+        Some(Command::Status) => {
+            status(root_env, runtime, &mut output, style)?;
         }
-        Some(Command::Accounts {
-            command_config,
-            options,
-            action,
-        }) => {
-            accounts(
-                root_env.with_override(command_config.as_deref()),
-                action,
-                &options,
-                runtime,
-                &mut output,
-                style,
-            )?;
+        Some(Command::Accounts { options, action }) => {
+            // Allow global --config at every level, but reject listing flags
+            // before a toggle so a request cannot silently skip a reload.
+            if action.is_some() && (options.reload || options.verbose || options.all) {
+                return Ok(clap_outcome(&Args::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--reload, --verbose and --all cannot be used with accounts enable or disable",
+                )));
+            }
+            accounts(root_env, action, &options, runtime, &mut output, style)?;
         }
-        Some(Command::Usage { command_config }) => {
-            usage(
-                root_env.with_override(command_config.as_deref()),
-                runtime,
-                &mut output,
-                style,
-            )?;
+        Some(Command::Usage) => {
+            usage(root_env, runtime, &mut output, style)?;
         }
         Some(Command::Config { command }) => {
             config_command(command, root_env, &mut output, style)?;
@@ -524,17 +489,13 @@ pub fn run_with_env(
         Some(Command::Service { command }) => {
             service_command(command, root_env, runtime, &mut output, style)?;
         }
-        Some(Command::Help { topic }) => {
-            output.line(&help_text(&topic)?);
-        }
         Some(Command::Launch {
-            command_config,
             harness,
             model,
             forwarded,
         }) => {
             launch(
-                root_env.with_override(command_config.as_deref()),
+                root_env,
                 harness,
                 model.as_deref(),
                 &forwarded,
@@ -543,13 +504,12 @@ pub fn run_with_env(
             )?;
         }
         Some(Command::Login {
-            command_config,
             provider,
             key,
             base_url,
         }) => {
             login(
-                root_env.with_override(command_config.as_deref()),
+                root_env,
                 &provider,
                 key.as_deref(),
                 base_url.as_deref(),
@@ -614,14 +574,6 @@ impl<'a> CommandEnv<'a> {
             config_path,
             home,
             cwd,
-        }
-    }
-
-    /// A command-level `--config` wins over the root one.
-    fn with_override(self, command_config: Option<&'a Path>) -> Self {
-        Self {
-            config_path: command_config.or(self.config_path),
-            ..self
         }
     }
 
@@ -860,17 +812,13 @@ fn service_command(
 ) -> Result<()> {
     match command {
         ServiceCommand::Install {
-            command_config,
             host,
             port,
             start,
             enable,
         } => {
             let path = runtime.install_service(ServiceInstallRequest {
-                config_path: env
-                    .with_override(command_config.as_deref())
-                    .config_path
-                    .map(Path::to_path_buf),
+                config_path: env.config_path.map(Path::to_path_buf),
                 host,
                 port,
                 start,
@@ -1471,34 +1419,6 @@ fn launch_plan(
                 ),
             })
         }
-    }
-}
-
-fn help_text(topic: &[String]) -> Result<String> {
-    let mut command = Args::command();
-    for item in topic {
-        let Some(next) = command
-            .get_subcommands()
-            .find(|subcommand| subcommand.get_name() == item)
-            .cloned()
-        else {
-            bail!("unknown help topic: {}", topic.join(" "));
-        };
-        command = next;
-    }
-    let bin_name = if topic.is_empty() {
-        "pengepul".to_string()
-    } else {
-        format!("pengepul {}", topic.join(" "))
-    };
-    command = command.bin_name(bin_name);
-    let text = command.render_help().to_string();
-    if topic.is_empty() {
-        Ok(text)
-    } else if let Some(index) = text.find("Usage:") {
-        Ok(text[index..].to_string())
-    } else {
-        Ok(text)
     }
 }
 

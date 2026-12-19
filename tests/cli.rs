@@ -309,9 +309,7 @@ fn help_command_prints_nested_help() {
     let outcome = run(&["help", "service", "install"], tmp.path(), &mut runtime);
 
     assert!(
-        outcome
-            .stdout
-            .starts_with("Usage: pengepul service install"),
+        outcome.stdout.contains("Usage: pengepul service install"),
         "{}",
         outcome.stdout
     );
@@ -5141,7 +5139,7 @@ fn help_launch_names_the_harnesses() {
     let outcome = run(&["help", "launch"], tmp.path(), &mut runtime);
 
     assert!(
-        outcome.stdout.starts_with("Usage: pengepul launch"),
+        outcome.stdout.contains("Usage: pengepul launch"),
         "{}",
         outcome.stdout
     );
@@ -6094,6 +6092,7 @@ fn accounts_list_flags_do_not_ride_on_a_toggle() {
     write_config(tmp.path(), "127.0.0.1", 8317);
     for argv in [
         &["accounts", "--reload", "disable", "key-1"][..],
+        &["accounts", "--all", "disable", "key-1"][..],
         &["accounts", "-v", "enable", "key-1"][..],
     ] {
         let mut runtime = FakeRuntime::default();
@@ -6726,6 +6725,89 @@ fn accounts_explains_when_only_disabled_accounts_remain() {
         assert!(
             out.contains("no enabled accounts") && out.contains("--all") && !out.contains("held"),
             "{out}"
+        );
+    }
+}
+
+#[test]
+fn help_and_long_help_agree_for_every_operation() {
+    let tmp = tempdir().unwrap();
+    let mut runtime = FakeRuntime::default();
+    for topic in [
+        "",
+        "serve",
+        "login",
+        "launch",
+        "status",
+        "update",
+        "accounts",
+        "usage",
+        "config",
+        "service",
+        "accounts enable",
+        "accounts disable",
+        "config path",
+        "config show",
+        "config api-key",
+        "service install",
+        "service start",
+        "service stop",
+        "service restart",
+        "service status",
+        "service logs",
+        "service uninstall",
+    ] {
+        let path: Vec<_> = topic.split_whitespace().collect();
+        let mut args = vec!["help"];
+        args.extend(&path);
+        let help = run(&args, tmp.path(), &mut runtime);
+        let mut flags = path.clone();
+        flags.push("--help");
+        assert_eq!(
+            help.stdout,
+            run(&flags, tmp.path(), &mut runtime).stdout,
+            "{topic}"
+        );
+        if let [group, action] = path.as_slice() {
+            assert_eq!(
+                help.stdout,
+                run(&[group, "help", action], tmp.path(), &mut runtime).stdout,
+                "{topic}"
+            );
+        }
+    }
+    assert!(runtime.calls.is_empty());
+}
+
+#[test]
+fn config_path_works_at_each_level_of_a_nested_command() {
+    let tmp = tempdir().unwrap();
+    let file = tmp.path().join("other.yaml");
+    std::fs::write(&file, "host: 127.0.0.1\nport: 8318\napi-keys: [sk-test]\n").unwrap();
+    let path = file.to_str().unwrap();
+    for pos in 0..=2 {
+        let mut runtime = FakeRuntime {
+            toggle_answer: Some(Ok(answer("disabled"))),
+            ..FakeRuntime::default()
+        };
+        for mut args in [
+            vec!["accounts", "disable", "key-1"],
+            vec!["service", "install"],
+            vec!["config", "path"],
+        ] {
+            args.splice(pos..pos, ["--config", path]);
+            let result = run(&args, tmp.path(), &mut runtime);
+            if args.contains(&"path") {
+                assert_eq!(result.stdout.trim(), path);
+            }
+        }
+        assert_eq!(
+            runtime.calls,
+            ["toggle:http://127.0.0.1:8318:sk-test:disable:key-1:-"]
+        );
+        assert_eq!(
+            runtime.install_request.unwrap().config_path.as_ref(),
+            Some(&file)
         );
     }
 }
