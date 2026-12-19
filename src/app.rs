@@ -747,16 +747,16 @@ pub fn create_app_with_upstream(config: Config, upstream: Arc<dyn UpstreamClient
     // `/v1/messages`. A base URL of `http://host:port/v1` therefore reaches Anthropic
     // routes as `/v1/v1/messages`. Mounting the API at both prefixes lets one documented
     // base URL serve every client. Exactly one duplicate is tolerated; `/v1/v1/v1` is 404.
+    let responses_route = post(responses).merge(codex_ws::route(format!(
+        "{}{CODEX_RESPONSES_PATH}",
+        CODEX_BASE_URL.replacen("https:", "wss:", 1)
+    )));
     let api = Router::new()
         .route("/models", get(models))
         .route("/chat/completions", post(chat_completions))
-        .route(
-            "/responses",
-            post(responses).merge(codex_ws::route(format!(
-                "{}{CODEX_RESPONSES_PATH}",
-                CODEX_BASE_URL.replacen("https:", "wss:", 1)
-            ))),
-        )
+        .route("/responses", responses_route.clone())
+        // OpenClaw's native ChatGPT transport appends /codex/responses.
+        .route(CODEX_RESPONSES_PATH, responses_route)
         .route("/messages", post(messages))
         .route("/messages/count_tokens", post(count_tokens));
     // Compressed only here. These payloads are tens of kilobytes of JSON and a
@@ -1891,8 +1891,56 @@ async fn chat_completions(
     route_provider_request(&state, &headers, &body, RequestRoute::Chat).await
 }
 
-async fn responses(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let body = match parse_request(&state, &headers, &body) {
+// OpenClaw compresses native Responses requests before sending them.
+// Bound decoded bytes independently of the extractor's wire-size limit.
+fn decode_responses_zstd(body: &[u8], limit: BodyLimit) -> Result<Value, AppError> {
+    use std::io::Read;
+    let max = match limit {
+        BodyLimit::Limited(bytes) => bytes,
+        BodyLimit::Unlimited => u64::MAX,
+    };
+    let invalid = |_| AppError::simple(StatusCode::BAD_REQUEST, "invalid zstd body");
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(body).map_err(invalid)?;
+    decoder.window_log_max(27).map_err(invalid)?;
+    let mut payload = Vec::new();
+    decoder
+        .take(max.saturating_add(1))
+        .read_to_end(&mut payload)
+        .map_err(invalid)?;
+    if payload.len() as u64 > max {
+        return Err(AppError::simple(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+        ));
+    }
+    serde_json::from_slice(&payload)
+        .map_err(|_| AppError::simple(StatusCode::BAD_REQUEST, "invalid JSON body"))
+}
+
+async fn responses(State(state): State<AppState>, mut headers: HeaderMap, body: Bytes) -> Response {
+    let parsed = if header_str(&headers, "content-encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("zstd"))
+    {
+        if let Err(error) = require_api_key(&state, &headers, true)
+            .and_then(|()| enforce_body_limit(&state, &headers))
+        {
+            return error.into_response();
+        }
+        headers.remove("content-encoding");
+        headers.remove(CONTENT_LENGTH);
+        let limit = state.body_limit;
+        tokio::task::spawn_blocking(move || decode_responses_zstd(&body, limit))
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::simple(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "request decoder failed",
+                ))
+            })
+    } else {
+        parse_request(&state, &headers, &body)
+    };
+    let body = match parsed {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
@@ -2632,6 +2680,12 @@ async fn route_codex_request(
     let client_wants_stream = request.client_wants_stream;
     let mut body = upstream_request_body(ProviderKind::Codex, route, body, model);
     codex_ws::cache_key(&mut body, headers);
+    // Chat clients such as Hermes and OpenClaw may send neither a session nor
+    // a cache key. Reuse rotation affinity, hashed to fit the 64-byte session
+    // header limit and keep any client-supplied identifiers opaque.
+    if route == RequestRoute::Chat && body.get("prompt_cache_key").is_none() {
+        body["prompt_cache_key"] = Value::String(sha256_hex(&request.conversation));
+    }
     if client_wants_stream {
         return match state
             .upstream
@@ -4831,6 +4885,26 @@ impl Translation {
     }
 }
 
+// GPT-6.2 and later place top-level instructions after the growing input.
+// Match the native clients by keeping Chat's instructions in the stable prefix.
+fn codex_developer_prefix(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let mut parts = version.split(['.', '-']);
+    match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+        Some(6) => {
+            version.starts_with("6.")
+                && parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|v| v >= 2)
+        }
+        Some(major) => major > 6,
+        None => false,
+    }
+}
+
 /// The body an upstream is handed: the client's, in the dialect that
 /// upstream speaks, carrying the resolved model id.
 fn upstream_request_body(
@@ -4851,6 +4925,23 @@ fn upstream_request_body(
         if route != RequestRoute::Responses {
             object.remove("max_output_tokens");
             object.remove("parallel_tool_calls");
+        }
+        if codex_developer_prefix(model) {
+            if route == RequestRoute::Chat
+                && let Some(Value::String(text)) = object.remove("instructions")
+                && !text.is_empty()
+                && let Some(input) = object.get_mut("input").and_then(Value::as_array_mut)
+            {
+                input.insert(
+                    0,
+                    json!({
+                        "type":"message", "role":"developer",
+                        "content":[{"type":"input_text","text":text}]
+                    }),
+                );
+            } else if route == RequestRoute::Responses && body.get("instructions").is_none() {
+                object.remove("instructions");
+            }
         }
         object.remove("prompt_cache_retention");
         object.remove("prompt_cache_options");

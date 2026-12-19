@@ -277,6 +277,29 @@ connection for prewarm and subsequent turns. If the account changes or the
 connection drops, reconnect with the full history. The relay never retries a
 submitted turn on another account. Set `supports_websockets = false` for SSE.
 
+For Codex Chat Completions, Pengepul preserves a client’s `prompt_cache_key`
+or fills it from the session header. If neither is present, the relay hashes
+the conversation affinity key. For unnamed sessions this uses the model,
+tools and opening two messages. Changing that opening can start a new cache
+entry. Clients that need distinct sessions with identical openings should
+send a stable, unique `x-session-id` for each conversation.
+
+For GPT-6.2 and later, Codex Chat Completions translation puts the system
+prompt in a leading developer message so the prefix stays in front of new
+turns. Native Responses clients can send that message directly.
+
+The Responses endpoint also accepts `/v1/codex/responses` for clients that
+append `/codex/responses` to their base URL. A POST may use
+`Content-Encoding: zstd`. The configured body limit applies to compressed
+and decoded bytes. Both endpoints require the same relay credentials.
+
+Hermes and OpenClaw native Codex transports can send `session_id` separately
+from `x-client-request-id`. The relay preserves both. OpenClaw's native
+ChatGPT transport also reads an account ID from its credential before
+making the request. A plain relay key alone does not satisfy that client
+check. Keep upstream OAuth credentials on the relay. The standard Chat
+Completions path works with a plain relay key.
+
 ### Optional Codex routing
 
 Add this block to the relay YAML and restart to enable it. Omitting the

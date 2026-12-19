@@ -3897,6 +3897,53 @@ async fn messages_route_forwards_anthropic_tool_choice_for_codex() {
 }
 
 #[tokio::test]
+async fn codex_chat_falls_back_to_stable_cache_keys_only_for_unnamed_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    save_provider_token(tmp.path(), ProviderId::codex(), "codex@example.com");
+    let upstream = Arc::new(FakeUpstream::default());
+    let app = create_app_with_upstream(config(tmp.path().to_path_buf()), upstream.clone());
+    let mut body = json!({
+        "model": "codex/gpt-5.4",
+        "messages": [{"role":"system","content":"fixture"},{"role":"user","content":"first"}],
+        "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    });
+    for turn in 0..5 {
+        let mut req = axum::http::Request::post("/v1/chat/completions")
+            .header("authorization", "Bearer sk-test")
+            .header("content-type", "application/json");
+        match turn {
+            1 => {
+                body["stream"] = json!(true);
+                body["messages"].as_array_mut().unwrap().extend([
+                    json!({"role":"assistant","content":"ok"}),
+                    json!({"role":"user","content":"continue"}),
+                ]);
+            }
+            2 => body["messages"][1]["content"] = json!("different"),
+            3 => req = req.header("x-session-id", "client-session"),
+            4 => body["prompt_cache_key"] = json!("client-key"),
+            _ => {}
+        }
+        let data = body.to_string();
+        let request = req
+            .header("content-length", data.len())
+            .body(Body::from(data))
+            .unwrap();
+        assert_eq!(raw_response(app.clone(), request).await.0, 200);
+    }
+    let calls = upstream.calls.lock().unwrap();
+    let keys: Vec<_> = calls
+        .iter()
+        .map(|r| r.body["prompt_cache_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys[0].len(), 64);
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert_eq!(keys[3], "client-session");
+    assert_eq!(keys[4], "client-key");
+}
+
+#[tokio::test]
 async fn chat_completions_route_adapts_codex_response_to_openai() {
     let tmp = tempfile::tempdir().expect("tempdir");
     save_token(
@@ -5893,7 +5940,7 @@ async fn fetched_cli_versions_reach_the_upstream_request_and_the_cache() {
     // AC-1, AC-2 (fetched above the configured floor), AC-5 (write side)
     let tmp = tempfile::tempdir().expect("tempdir");
     anthropic_account(tmp.path());
-    let upstream = VersionedUpstream::shipping("2.1.251", "0.151.0");
+    let upstream = VersionedUpstream::shipping("2.1.251", "0.181.0");
     let app = create_app_with_upstream(config(tmp.path().to_path_buf()), upstream.clone());
     upstream.fetched().await;
 
@@ -5907,12 +5954,12 @@ async fn fetched_cli_versions_reach_the_upstream_request_and_the_cache() {
             .codex
             .get("cli-version")
             .map(String::as_str),
-        Some("0.151.0")
+        Some("0.181.0")
     );
 
     let cached = CliVersions::load(&tmp.path().join("cloaking-versions.json"));
     assert_eq!(cached.claude, "2.1.251".parse().ok());
-    assert_eq!(cached.codex, "0.151.0".parse().ok());
+    assert_eq!(cached.codex, "0.181.0".parse().ok());
 }
 
 #[tokio::test]
@@ -5973,7 +6020,7 @@ async fn a_fetch_that_parses_to_nothing_keeps_the_known_versions() {
     let cache = tmp.path().join("cloaking-versions.json");
     CliVersions {
         claude: "2.1.200".parse().ok(),
-        codex: "0.140.0".parse().ok(),
+        codex: "0.180.0".parse().ok(),
     }
     .save(&cache)
     .expect("seed cache");
@@ -5991,11 +6038,11 @@ async fn a_fetch_that_parses_to_nothing_keeps_the_known_versions() {
             .codex
             .get("cli-version")
             .map(String::as_str),
-        Some("0.140.0")
+        Some("0.180.0")
     );
     let kept = CliVersions::load(&cache);
     assert_eq!(kept.claude, "2.1.200".parse().ok());
-    assert_eq!(kept.codex, "0.140.0".parse().ok());
+    assert_eq!(kept.codex, "0.180.0".parse().ok());
 }
 
 /// ARCHITECTURE, "A counter counts outcomes, never attempts": a client that hangs
@@ -10670,4 +10717,33 @@ async fn codex_profile_persists_only_the_failed_model_and_only_when_enabled() {
     cfg.codex_routing = None;
     let app = create_app_with_upstream(cfg, healthy);
     assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 200);
+}
+
+#[tokio::test]
+async fn openclaw_native_codex_accepts_authenticated_compressed_responses() {
+    let tmp = tempfile::tempdir().unwrap();
+    save_provider_token(tmp.path(), ProviderId::codex(), "codex@example.com");
+    let upstream = Arc::new(FakeUpstream::default());
+    let app = create_app_with_upstream(config(tmp.path().to_path_buf()), upstream.clone());
+    let payload = json!({"model":"codex/gpt-6.3-astra","stream":true,"store":false,
+        "input":[{"role":"developer","content":"fixture"},{"role":"user","content":"hi"}],
+        "prompt_cache_key":"session","reasoning":{"effort":"low"}});
+    let data = zstd::encode_all(payload.to_string().as_bytes(), 1).unwrap();
+    for (key, expected) in [("wrong", 403), ("sk-test", 200)] {
+        let request = axum::http::Request::post("/v1/codex/responses")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .header("content-encoding", "zstd")
+            .header("session_id", "session")
+            .header("content-length", data.len())
+            .body(Body::from(data.clone()))
+            .unwrap();
+        assert_eq!(raw_response(app.clone(), request).await.0, expected);
+    }
+    let calls = upstream.calls();
+    assert_eq!(calls.len(), 1);
+    let mut expected = payload;
+    expected["model"] = json!("gpt-6.3-astra");
+    assert_eq!(calls[0].body, expected);
+    assert!(!calls[0].request_headers.contains_key("content-encoding"));
 }

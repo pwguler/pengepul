@@ -16,7 +16,7 @@ pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub const CODEX_RESPONSES_PATH: &str = "/codex/responses";
 pub const CODEX_MODELS_PATH: &str = "/codex/models";
 pub const CODEX_DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
-pub const CODEX_DEFAULT_CLI_VERSION: &str = "0.125.0";
+pub const CODEX_DEFAULT_CLI_VERSION: &str = "0.179.0";
 
 /// Grok build's relay. The session token minted by the auth.x.ai OAuth flow is
 /// a bearer here, with the routing and version headers below. The `/v1` is

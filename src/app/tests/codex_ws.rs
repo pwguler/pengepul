@@ -170,3 +170,69 @@ fn codex_native_responses_preserve_tools_and_reasoning() {
     assert_eq!(headers["session-id"], "key-a");
     assert_eq!(headers["x-client-request-id"], "key-a");
 }
+
+#[test]
+fn native_codex_session_and_request_ids_can_differ() {
+    let mut out = std::collections::BTreeMap::new();
+    super::super::codex_ws::session_headers(
+        &mut out,
+        &[
+            ("session_id".into(), "physical".into()),
+            ("x-client-request-id".into(), "logical".into()),
+        ]
+        .into(),
+        &json!({"prompt_cache_key":"logical"}),
+    );
+    assert_eq!(out["session_id"], "physical");
+    assert_eq!(out["x-client-request-id"], "logical");
+    assert!(!out.contains_key("session-id"));
+}
+
+#[test]
+fn native_codex_keeps_the_developer_prefix_once() {
+    use super::super::{ProviderKind, RequestRoute, upstream_request_body};
+    let req =
+        json!({"messages":[{"role":"system","content":"rules"},{"role":"user","content":"test"}]});
+    for model in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.10", "gpt-7"] {
+        let translated =
+            upstream_request_body(ProviderKind::Codex, RequestRoute::Chat, &req, model);
+        assert_eq!(translated["input"][0]["role"], "developer");
+        assert_eq!(translated["input"][0]["content"][0]["text"], "rules");
+        assert_eq!(translated["input"][1]["role"], "user");
+        assert!(translated.get("instructions").is_none());
+        let native = upstream_request_body(
+            ProviderKind::Codex,
+            RequestRoute::Responses,
+            &translated,
+            model,
+        );
+        assert_eq!(native, translated);
+    }
+    for model in ["gpt-5.4", "gpt-6-astra", "gpt-6.1-sol"] {
+        let translated =
+            upstream_request_body(ProviderKind::Codex, RequestRoute::Chat, &req, model);
+        assert_eq!(translated["instructions"], "rules");
+        assert_eq!(translated["input"][0]["role"], "user");
+    }
+}
+
+#[test]
+fn compressed_responses_are_limited_after_decoding() {
+    use super::super::{BodyLimit, decode_responses_zstd};
+    let raw = json!({"input":"a".repeat(4096)}).to_string();
+    let data = zstd::encode_all(raw.as_bytes(), 1).unwrap();
+    let limit = raw.len() as u64;
+    assert!(decode_responses_zstd(&data, BodyLimit::Limited(limit)).is_ok());
+    assert_eq!(
+        decode_responses_zstd(&data, BodyLimit::Limited(limit - 1))
+            .unwrap_err()
+            .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        decode_responses_zstd(b"bad", BodyLimit::Unlimited)
+            .unwrap_err()
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+}

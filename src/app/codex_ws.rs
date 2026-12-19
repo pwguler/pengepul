@@ -60,7 +60,13 @@ pub(super) fn session_headers(
             })
         });
     if let Some(id) = id {
-        out.insert("session-id".into(), id.into());
+        // Hermes and OpenClaw use the underscore spelling for native SSE.
+        let name = if incoming.get("session_id").is_some_and(|value| value == id) {
+            "session_id"
+        } else {
+            "session-id"
+        };
+        out.insert(name.into(), id.into());
         out.insert("x-client-request-id".into(), id.into());
     }
     for name in [
