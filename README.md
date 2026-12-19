@@ -256,6 +256,14 @@ curl -sS http://127.0.0.1:8317/v1/chat/completions \
   "messages": [{"role": "user", "content": "reply exactly: pong"}]}'
 ```
 
+## Codex context windows
+
+For Codex, `/v1/models` reports the provider's positive integer
+`max_context_window` as `context_window`. If the maximum is missing or invalid,
+the relay keeps the existing window. This changes the size clients use for
+context budgeting. Actual request limits depend on the upstream account and model.
+Pi refreshes the relay catalog on startup. A local model override can take precedence.
+
 ## Codex CLI
 
 For a local relay, add a provider to `~/.codex/config.toml` and select it for one

@@ -1085,8 +1085,16 @@ pub fn parse_codex(body: &Value, provider: &ProviderId) -> FetchedModels {
     let metadata = listed
         .iter()
         .filter_map(|(id, entry)| {
-            ranked_metadata(id, provider, ModelMetadata::from_json(entry), None)
-                .map(|meta| (id.clone(), meta))
+            let mut upstream = ModelMetadata::from_json(entry);
+            // Codex publishes the default window and the model's upper limit separately.
+            if let Some(limit) = entry
+                .get("max_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+            {
+                upstream.get_or_insert_default().context_window = Some(limit);
+            }
+            ranked_metadata(id, provider, upstream, None).map(|meta| (id.clone(), meta))
         })
         .collect();
     let ids = listed.into_iter().map(|(id, _)| id).collect();
@@ -1441,6 +1449,58 @@ mod tests {
             .get("Qwen3.8-27B-Uncensored-MLX")
             .expect("qwen metadata");
         assert_eq!(qwen.context_window, Some(262_144));
+    }
+
+    #[test]
+    fn codex_advertises_each_models_maximum_without_changing_output_limits() {
+        let mut catalog = ModelCatalog::default();
+        catalog.set_direct(ProviderKind::Codex, parse_codex(&json!({"models":[
+            {"slug":"gpt-6.3-astra","context_window":272_000,"max_context_window":872_000,"max_output_tokens":64_000},
+            {"slug":"max-only","max_context_window":456_000}
+        ]}), &ProviderId::codex()));
+        let rows = catalog.advertised();
+        let meta = |id: &str| {
+            rows.iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .metadata
+                .as_ref()
+                .unwrap()
+        };
+        assert_eq!(meta("codex/gpt-6.3-astra").context_window, Some(872_000));
+        assert_eq!(meta("codex/gpt-6.3-astra").max_output_tokens, Some(64_000));
+        assert_eq!(meta("codex/max-only").context_window, Some(456_000));
+    }
+
+    #[test]
+    fn invalid_codex_maximum_keeps_the_default_window() {
+        for invalid in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!("invalid"),
+            json!(1.5),
+        ] {
+            let models = parse_codex(
+                &json!({"models":[
+                    {"slug":"test","context_window":272_000,"max_context_window":invalid}
+                ]}),
+                &ProviderId::codex(),
+            );
+            assert_eq!(models.metadata["test"].context_window, Some(272_000));
+        }
+    }
+
+    #[test]
+    fn compatible_providers_keep_their_own_context_window() {
+        let models = parse_openai(
+            &json!({"data":[
+                {"id":"test","context_window":128_000,"max_context_window":872_000}
+            ]}),
+            &ProviderId::generic("example"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(models.metadata["test"].context_window, Some(128_000));
     }
 
     #[test]
