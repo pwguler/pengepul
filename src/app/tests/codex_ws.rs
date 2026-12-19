@@ -11,11 +11,34 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn codex_socket_reuses_one_authenticated_connection_across_turns() {
-    let tmp = tempfile::tempdir().unwrap();
+    check_socket(false).await;
+}
+
+#[tokio::test]
+async fn codex_profile_pins_the_socket_without_session_affinity() {
+    check_socket(true).await;
+}
+
+fn socket_state(tmp: &tempfile::TempDir, profile: bool) -> super::super::AppState {
     let mut credential = token("test@example.org", "upstream-key", "2099-01-01T00:00:00Z");
     credential.provider = ProviderId::codex();
     save_token(tmp.path(), &credential).unwrap();
-    let state = admin_state(tmp.path(), test_config(tmp.path().into()));
+    let mut cfg = test_config(tmp.path().into());
+    if profile {
+        credential.email = "z@example.org".into();
+        credential.access_token = "other".into();
+        save_token(tmp.path(), &credential).unwrap();
+        cfg.codex_routing = Some(crate::accounts::routing::CodexRouting::default());
+    }
+    let managers = super::super::build_account_managers(&cfg);
+    let mut state = admin_state(tmp.path(), cfg);
+    state.account_managers = std::sync::Arc::new(managers);
+    state
+}
+
+async fn check_socket(profile: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = socket_state(&tmp, profile);
     let vendor = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = format!("ws://{}/responses", vendor.local_addr().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

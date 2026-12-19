@@ -46,6 +46,7 @@ fn config() -> Config {
             poll_minutes: 15,
         },
         rotation: BTreeMap::default(),
+        codex_routing: None,
         priority: BTreeMap::default(),
         allow: BTreeMap::default(),
         path: None,

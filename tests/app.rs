@@ -322,6 +322,7 @@ fn config(auth_dir: PathBuf) -> Config {
             poll_minutes: 15,
         },
         rotation: BTreeMap::default(),
+        codex_routing: None,
         priority: BTreeMap::default(),
         allow: BTreeMap::default(),
         path: None,
@@ -10585,4 +10586,88 @@ async fn an_output_ceiling_leaves_room_past_the_thinking_budget() {
             "{model}: max_tokens {limit} <= budget {budget}"
         );
     }
+}
+
+#[tokio::test]
+async fn codex_profile_only_changes_codex_routing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config_with_groq(tmp.path().into());
+    cfg.codex_routing = Some(
+        serde_yaml::from_str("force-model-prefix: true\naccounts: {shared: {prefix: lab}}")
+            .unwrap(),
+    );
+    for provider in [
+        ProviderId::anthropic(),
+        ProviderId::codex(),
+        ProviderId::generic("groq"),
+        ProviderId::grok(),
+        ProviderId::antigravity(),
+    ] {
+        save_token(tmp.path(), &built_in_token(provider, "shared")).unwrap();
+    }
+    let fake = Arc::new(FakeUpstream::default());
+    let generic = Arc::new(GenericUpstream::default());
+    let grok = Arc::new(GrokUpstream::new());
+    let app = create_app_with_upstream(cfg.clone(), fake.clone());
+    for (relay, model) in [
+        (app.clone(), "anthropic/claude-sonnet-4-6"),
+        (app.clone(), "antigravity/gemini-4-neon-low"),
+        (
+            create_app_with_upstream(cfg.clone(), generic.clone()),
+            "groq/llama-3.3-70b",
+        ),
+        (create_app_with_upstream(cfg, grok.clone()), "grok/grok-4.6"),
+        (app.clone(), "lab/gpt-5.4"),
+    ] {
+        let (status, body) = post_model(&relay, "/v1/chat/completions", model).await;
+        assert_eq!(status, 200, "{model} {body}");
+    }
+    assert_eq!(
+        post_model(&app, "/v1/chat/completions", "codex/gpt-5.4")
+            .await
+            .0,
+        503
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].account.provider, ProviderId::anthropic());
+    assert_eq!(calls[1].account.provider, ProviderId::antigravity());
+    assert_eq!(calls[2].account.provider, ProviderId::codex());
+    assert_eq!(calls[2].body["model"], "gpt-5.4");
+    assert_eq!(
+        generic.calls()[0].account.provider,
+        ProviderId::generic("groq")
+    );
+    assert_eq!(
+        grok.calls.lock().unwrap()[0].account.provider,
+        ProviderId::grok()
+    );
+}
+
+#[tokio::test]
+async fn codex_profile_persists_only_the_failed_model_and_only_when_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config(tmp.path().into());
+    save_provider_token(tmp.path(), ProviderId::codex(), "codex@example.org");
+    save_provider_token(tmp.path(), ProviderId::anthropic(), "codex@example.org");
+    cfg.codex_routing = Some(
+        serde_yaml::from_str("cooldown: {save-cooldown-status: true, status-code: 529}").unwrap(),
+    );
+    let app = create_app_with_upstream(cfg.clone(), Arc::new(NotFoundUpstream));
+    let uri = "/v1/chat/completions";
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 404);
+    let disk = std::fs::read_to_string(tmp.path().join("codex/routing.cds")).unwrap();
+    assert!(!disk.contains("codex@example.org"));
+    let healthy = Arc::new(FakeUpstream::default());
+    let app = create_app_with_upstream(cfg.clone(), healthy.clone());
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 529);
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.5").await.0, 200);
+    assert_eq!(
+        post_model(&app, uri, "anthropic/claude-sonnet-4-6").await.0,
+        200
+    );
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 529);
+    cfg.codex_routing = None;
+    let app = create_app_with_upstream(cfg, healthy);
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 200);
 }

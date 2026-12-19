@@ -429,7 +429,10 @@ fn usage_json(email: &str, usage: &PersistedUsage, cutoff: &str) -> serde_json::
     fields
 }
 
+pub mod routing;
+
 pub struct AccountManager {
+    codex_router: Option<routing::Router>,
     auth_dir: PathBuf,
     provider: ProviderId,
     refresh: RefreshFn,
@@ -483,6 +486,7 @@ impl AccountManager {
             priorities,
             rotation,
             last_placed: None,
+            codex_router: None,
             persisted_usage: BTreeMap::new(),
             affinity: BTreeMap::new(),
             quota: BTreeMap::new(),
@@ -831,6 +835,7 @@ impl AccountManager {
     }
 
     pub fn record_success(&mut self, email: &str, usage: Option<&UsageData>, model: &str) {
+        self.clear_model_failure(email, model);
         let Some(state) = self.accounts.get_mut(email) else {
             return;
         };
@@ -879,7 +884,12 @@ impl AccountManager {
     /// whose request already reached an outcome. Counts no new outcome:
     /// `requests` must keep equalling `successes + failures`.
     pub fn record_billing_cooldown(&mut self, email: &str, detail: &str) {
-        let has_sibling = self.has_sibling();
+        let override_seconds = self
+            .codex_router
+            .as_ref()
+            .and_then(|r| r.cooldown(email, "billing"));
+        let has_sibling =
+            (self.has_sibling() || self.codex_router.is_some()) && override_seconds != Some(0.);
         let Some(state) = self.accounts.get_mut(email) else {
             return;
         };
@@ -899,7 +909,7 @@ impl AccountManager {
         // cycle that let a depleted key be drawn six times an hour indefinitely.
         let (base, maximum) = state.failure_cooldown("billing");
         let multiplier = 2_f64.powi(i32::try_from(state.failure_count - 1).unwrap_or(0));
-        let cooldown = unix_now() + (base * multiplier).min(maximum);
+        let cooldown = unix_now() + override_seconds.unwrap_or((base * multiplier).min(maximum));
         // Same rule as `record_failure`: a cooldown only ever grows, so a billing
         // rejection cannot collapse a 24-hour reauth cooldown back to minutes — and the
         // recorded reason belongs inside that guard for the same reason its sibling keeps
@@ -924,7 +934,12 @@ impl AccountManager {
         detail: Option<&str>,
         retry_hint: Option<Duration>,
     ) {
-        let has_sibling = self.has_sibling();
+        let override_seconds = self
+            .codex_router
+            .as_ref()
+            .and_then(|r| r.cooldown(email, kind));
+        let has_sibling =
+            (self.has_sibling() || self.codex_router.is_some()) && override_seconds != Some(0.);
         let Some(state) = self.accounts.get_mut(email) else {
             return;
         };
@@ -949,7 +964,10 @@ impl AccountManager {
             hint.as_secs_f64().min(RETRY_HINT_CEILING_SECONDS)
         });
         let now = unix_now();
-        let cooldown = now + (base * multiplier).min(maximum).max(hinted);
+        let cooldown = now
+            + override_seconds
+                .unwrap_or((base * multiplier).min(maximum))
+                .max(hinted);
         // A cooldown only ever grows. A reauth cooldown is 24 hours; a
         // failure recorded after it must not collapse the account back to
         // seconds and re-select it into a failure loop.
@@ -1405,6 +1423,7 @@ impl AccountManager {
     /// are swallowed: losing an increment of observability must never
     /// fail the request that produced it.
     fn persist_usage(&self) {
+        self.save_cooldowns();
         // One cutoff for the whole write, so every record's window ends on the
         // same day (usage-trend AC-4).
         let cutoff = retention_cutoff();

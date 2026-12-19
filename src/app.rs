@@ -826,6 +826,9 @@ fn build_account_managers(config: &Config) -> AccountManagers {
     );
     let _ = anthropic.load();
     let _ = codex.load();
+    if let Some(profile) = &config.codex_routing {
+        codex.configure_codex(profile.clone());
+    }
     let _ = grok.load();
     // Google access tokens live an hour; the lead refreshes five minutes
     // before expiry, which is the room Google's own clients keep.
@@ -2070,6 +2073,7 @@ fn model_not_allowed(model_id: &str, model: &str, provider: ProviderId) -> AppEr
 /// resolves to, the id the upstream is asked for, whether the client wants a
 /// stream, and the conversation it belongs to.
 struct ResolvedRequest {
+    routing: Option<crate::accounts::routing::Route>,
     provider: ProviderId,
     model: String,
     client_wants_stream: bool,
@@ -2091,9 +2095,20 @@ async fn resolve_route_request(
             "model is required",
         ));
     };
-    let (provider, model) = resolve_model(state, model_id).await?;
+    let prefixed = state
+        .config
+        .codex_routing
+        .as_ref()
+        .and_then(|profile| profile.prefixed(model_id));
+    let normalized = prefixed.map(|(_, model)| format!("codex/{model}"));
+    let (provider, model) = resolve_model(state, normalized.as_deref().unwrap_or(model_id)).await?;
+    let routing = (provider.kind == ProviderKind::Codex && state.config.codex_routing.is_some())
+        .then(|| {
+            crate::accounts::routing::Route::new(&model, prefixed.map(|(p, _)| p), headers, body)
+        });
     check_fallback_models(state, &provider, body)?;
     Ok(ResolvedRequest {
+        routing,
         model,
         client_wants_stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         conversation: if provider.kind == ProviderKind::Codex {
@@ -2116,6 +2131,9 @@ async fn route_provider_request(
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    if let Some(q) = &request.routing {
+        return profiled_codex(state, headers, body, route, &request, q).await;
+    }
     let names_a_thread = body.get("thread").is_some_and(|thread| !thread.is_null());
     if route == RequestRoute::Messages
         && request.provider.kind == ProviderKind::Anthropic
@@ -3045,7 +3063,7 @@ async fn stream_accounting(
             owed: Arc::new(AtomicBool::new(true)),
         })
     } else {
-        record_provider_failure(state, provider, account, status, None, retry_hint).await;
+        record_model_failure(state, provider, account, status, None, retry_hint, model).await;
         None
     }
 }
@@ -3068,13 +3086,14 @@ async fn record_json_result(
         )
         .await;
     } else {
-        record_provider_failure(
+        record_model_failure(
             state,
             provider,
             account,
             response.status,
             None,
             response.retry_hint,
+            model,
         )
         .await;
     }
@@ -3488,9 +3507,106 @@ async fn next_provider_account(
         }
     };
     let result = manager.account_for(conversation);
+    finish_selection(
+        &mut manager,
+        provider,
+        conversation,
+        result,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await
+}
+
+async fn profiled_codex(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Value,
+    route: RequestRoute,
+    request: &ResolvedRequest,
+    q: &crate::accounts::routing::Route,
+) -> Response {
+    let mut plan = crate::accounts::routing::Plan::default();
+    let mut last = None;
+    loop {
+        let account = match profiled_account(state, &request.conversation, q, &mut plan).await {
+            Ok(a) => a,
+            Err(e) if e.error_type == Some("token_refresh_failed") => {
+                plan.retry(401);
+                last = Some(e.into_response());
+                continue;
+            }
+            Err(e) => return last.unwrap_or_else(|| e.into_response()),
+        };
+        let mut response =
+            route_codex_request(state, headers, body, route, request, &account).await;
+        if !plan.retry(response.status().as_u16()) {
+            if !is_account_scoped_billing_failure(
+                state,
+                ProviderId::codex(),
+                &account,
+                &mut response,
+            )
+            .await
+            {
+                return response;
+            }
+            plan.retry(402);
+        }
+        last = Some(response);
+    }
+}
+
+async fn profiled_account(
+    state: &AppState,
+    conversation: &str,
+    q: &crate::accounts::routing::Route,
+    plan: &mut crate::accounts::routing::Plan,
+) -> Result<AvailableAccount, AppError> {
+    loop {
+        let mut manager = state.account_managers.codex.lock().await;
+        match manager.routed(q, plan) {
+            Ok(result) => {
+                let status = if result.retry_after_seconds.is_some() {
+                    StatusCode::from_u16(
+                        state
+                            .config
+                            .codex_routing
+                            .as_ref()
+                            .unwrap()
+                            .cooldown
+                            .status_code,
+                    )
+                    .unwrap_or(StatusCode::TOO_MANY_REQUESTS)
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                return finish_selection(
+                    &mut manager,
+                    ProviderId::codex(),
+                    conversation,
+                    result,
+                    status,
+                )
+                .await;
+            }
+            Err(delay) => {
+                drop(manager);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+async fn finish_selection(
+    manager: &mut AccountManager,
+    provider: ProviderId,
+    conversation: &str,
+    result: crate::accounts::AccountResult,
+    unavailable: StatusCode,
+) -> Result<AvailableAccount, AppError> {
     let Some(account) = result.account else {
         return Err(AppError::provider(
-            StatusCode::SERVICE_UNAVAILABLE,
+            unavailable,
             no_account_message(
                 &provider,
                 result.failure_kind.as_deref(),
@@ -3730,6 +3846,36 @@ async fn record_billing_cooldown(
 /// grows, and `GET /admin/accounts` is where an operator reads it.
 fn error_chain(error: &anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+async fn record_model_failure(
+    state: &AppState,
+    provider: ProviderId,
+    account: &AvailableAccount,
+    status: StatusCode,
+    detail: Option<&str>,
+    hint: Option<Duration>,
+    model: &str,
+) {
+    if provider.kind == ProviderKind::Codex
+        && state.config.codex_routing.is_some()
+        && matches!(status.as_u16(),401..=404|408|429|500..=599)
+    {
+        let kind = match status.as_u16() {
+            402 => "billing",
+            404 => "unsupported",
+            _ => classify_status(status),
+        };
+        let hint = hint.filter(|_| matches!(status.as_u16(), 404 | 429 | 503));
+        state
+            .account_managers
+            .codex
+            .lock()
+            .await
+            .codex_model_failure(&account.token.email, model, kind, hint);
+    } else {
+        record_provider_failure(state, provider, account, status, detail, hint).await;
+    }
 }
 
 /// Count a failed request against its account. A 429 or 503 that carried a Retry hint cools
@@ -4209,13 +4355,14 @@ async fn record_stream_success(accounting: Option<&StreamAccounting>, usage: &Us
 async fn record_stream_failure(accounting: Option<&StreamAccounting>, detail: &str) {
     if let Some(accounting) = accounting {
         accounting.settle();
-        record_provider_failure(
+        record_model_failure(
             &accounting.state,
             accounting.provider.clone(),
             &accounting.account,
             StatusCode::BAD_GATEWAY,
             Some(detail),
             None,
+            &accounting.model,
         )
         .await;
     }
@@ -6866,6 +7013,7 @@ mod tests {
                 poll_minutes: 15,
             },
             rotation: BTreeMap::default(),
+            codex_routing: None,
             priority: BTreeMap::default(),
             allow: BTreeMap::default(),
             path: None,

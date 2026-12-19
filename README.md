@@ -277,6 +277,65 @@ connection for prewarm and subsequent turns. If the account changes or the
 connection drops, reconnect with the full history. The relay never retries a
 submitted turn on another account. Set `supports_websockets = false` for SSE.
 
+### Optional Codex routing
+
+Add this block to the relay YAML and restart to enable it. Omitting the
+block keeps the original selector. Only the Codex pool reads this profile.
+The relay continues to use the existing allow list and API keys.
+
+```yaml
+codex-routing:
+  strategy: weighted-round-robin
+  session-affinity: true
+  session-affinity-ttl: 1h
+  session-affinity-subagents: true
+  session-affinity-rebind-on: quota
+  session-affinity-rebind-on-models: []
+  force-model-prefix: false
+  retry:
+    request-retry: 3
+    max-retry-credentials: 0
+    max-retry-interval: 30
+  cooldown:
+    disable-cooling: false
+    save-cooldown-status: false
+    transient-error-cooldown-seconds: 0
+    status-code: 0
+  accounts:
+    alice@example.org: {priority: 1, weight: 3}
+    bob@example.org: {priority: 1, weight: 1, prefix: lab}
+```
+
+Account keys are local Codex login emails. The highest numeric priority
+wins for new sessions. The profile replaces the Codex entries in
+`rotation` and `priority` for request selection. Use `round-robin` (default),
+`fill-first`, or `weighted-round-robin`. Weight defaults to 1 and can be at
+most 1,000,000. Nonpositive weights exclude accounts in weighted mode.
+Sticky turns consume credits. The selector keeps separate credits per
+model and eligible account set. A request for `lab/gpt-6.3-astra` selects
+only lab accounts. With `force-model-prefix` enabled, a bare model excludes
+prefixed accounts unless the prefix equals the model. Provider IDs are reserved.
+
+Affinity defaults to off. Supply a stable session ID or prompt cache key.
+Without one, the selector compares hashed histories and looks for at least
+two trailing turns across compaction. It retains up to 128 turn hashes per
+binding and 4,096 bindings in memory. Children can inherit a parent's
+account and guardian reviews can inherit across models. An existing binding
+takes precedence over priority. The default `any` policy rebinds on failover.
+`quota` preserves the original binding after transient failures. `never`
+restricts retries to that binding. Listed models use `never` regardless of
+the global policy. A live WebSocket stays on its original account.
+
+Retry counts are additional rounds. The credential cap applies per round,
+with zero allowing all eligible credentials. The interval bounds cooldown
+waits in seconds. Per-account `request-retry` and `disable-cooling` override
+the global settings. Negative retry counts on accounts inherit the global
+value. A transient cooldown of zero selects 60 seconds and -1 disables it.
+When all eligible accounts are cooling, status zero selects HTTP 429.
+Optional persistence saves hashed identifiers and cooldown state in
+`codex/routing.cds` under the auth directory. Session bindings and weighted
+credits reset on restart.
+
 ## Commands
 
 ```sh

@@ -179,9 +179,28 @@ impl Connection {
         let attempts = super::provider_account_count(state, provider.clone())
             .await
             .max(1);
-        for attempt in 1..=attempts {
-            let account =
-                next_provider_account(state, provider.clone(), &request.conversation).await?;
+        let mut plan = crate::accounts::routing::Plan::default();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let account = if let Some(q) = &request.routing {
+                match super::profiled_account(state, &request.conversation, q, &mut plan).await {
+                    Ok(account) => account,
+                    Err(e) if e.error_type == Some("token_refresh_failed") => {
+                        plan.retry(401);
+                        continue;
+                    }
+                    Err(_) if plan.status != 0 => {
+                        return Err(AppError::simple(
+                            StatusCode::from_u16(plan.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                            "Codex WebSocket handshake failed",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                next_provider_account(state, provider.clone(), &request.conversation).await?
+            };
             let req = handshake(target, state, headers, body, &account)?;
             let status = match timeout(silence, connect_async(req)).await {
                 Ok(Ok((upstream, _))) => {
@@ -195,12 +214,25 @@ impl Connection {
                 Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => response.status(),
                 _ => StatusCode::BAD_GATEWAY,
             };
-            record_provider_failure(state, provider.clone(), &account, status, None, None).await;
-            if attempt == attempts || !super::should_retry_upstream_status(status) {
+            super::record_model_failure(
+                state,
+                provider.clone(),
+                &account,
+                status,
+                None,
+                None,
+                &request.model,
+            )
+            .await;
+            let retry = if request.routing.is_some() {
+                plan.retry(status.as_u16())
+            } else {
+                attempt < attempts && super::should_retry_upstream_status(status)
+            };
+            if !retry {
                 return Err(AppError::simple(status, "Codex WebSocket handshake failed"));
             }
         }
-        Err(disconnected())
     }
 
     async fn send(
@@ -238,13 +270,14 @@ impl Connection {
                     .and_then(|v| u16::try_from(v).ok())
                     .and_then(|v| StatusCode::from_u16(v).ok())
                     .unwrap_or(StatusCode::BAD_REQUEST);
-                record_provider_failure(
+                super::record_model_failure(
                     state,
                     ProviderId::codex(),
                     &self.account,
                     status,
                     None,
                     None,
+                    model,
                 )
                 .await;
             }
@@ -270,8 +303,13 @@ impl Connection {
                 "session changed, reconnect to start a new conversation",
             ));
         }
-        let account =
-            next_provider_account(state, ProviderId::codex(), &request.conversation).await?;
+        let account = if let Some(q) = &request.routing {
+            let mut plan = crate::accounts::routing::Plan::default();
+            plan.pin = Some(self.account.token.email.clone());
+            super::profiled_account(state, &request.conversation, q, &mut plan).await?
+        } else {
+            next_provider_account(state, ProviderId::codex(), &request.conversation).await?
+        };
         if self.account.token.email != account.token.email {
             return Err(invalid(
                 "account changed, reconnect to start a new conversation",

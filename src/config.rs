@@ -86,6 +86,7 @@ pub struct Config {
     /// How each Pool hands out new conversations, keyed by Provider id. A Provider left out
     /// rotates by [`RotationMode::Priority`].
     pub rotation: BTreeMap<String, RotationMode>,
+    pub codex_routing: Option<crate::accounts::routing::CodexRouting>,
     /// Each Account's Priority, keyed by Provider id and then Account key. Smaller is
     /// preferred; an Account left out takes [`DEFAULT_PRIORITY`].
     pub priority: BTreeMap<String, BTreeMap<String, i64>>,
@@ -207,6 +208,8 @@ struct RawConfig {
     priority: BTreeMap<String, BTreeMap<String, i64>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     rotation: BTreeMap<String, RotationMode>,
+    #[serde(rename = "codex-routing", skip_serializing_if = "Option::is_none")]
+    codex_routing: Option<crate::accounts::routing::CodexRouting>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -305,6 +308,7 @@ impl Default for RawConfig {
             quota: RawQuota::default(),
             priority: BTreeMap::new(),
             rotation: BTreeMap::new(),
+            codex_routing: None,
         }
     }
 }
@@ -480,7 +484,7 @@ pub fn reread_config(path: &Path) -> Result<Config> {
 
 fn config_from_raw(raw: RawConfig, home: &Path, path: PathBuf) -> Result<Config> {
     let (providers, allow) = validate_providers(&raw.providers)?;
-    Ok(Config {
+    let config = Config {
         host: raw.host,
         port: raw.port,
         auth_dir: resolve_auth_dir(&raw.auth_dir, home),
@@ -508,10 +512,15 @@ fn config_from_raw(raw: RawConfig, home: &Path, path: PathBuf) -> Result<Config>
             poll_minutes: raw.quota.poll_minutes.max(1),
         },
         rotation: raw.rotation,
+        codex_routing: raw.codex_routing,
         priority: raw.priority,
         allow,
         path: Some(path),
-    })
+    };
+    if let Some(profile) = &config.codex_routing {
+        profile.validate(&config.known_providers())?;
+    }
+    Ok(config)
 }
 
 fn read_raw(path: &Path) -> Result<RawConfig> {
