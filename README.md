@@ -256,6 +256,27 @@ curl -sS http://127.0.0.1:8317/v1/chat/completions \
   "messages": [{"role": "user", "content": "reply exactly: pong"}]}'
 ```
 
+## Codex CLI
+
+For a local relay, add a provider to `~/.codex/config.toml` and select it for one
+session with `codex -c 'model_provider="pengepul"'`. Set `PENGEPUL_API_KEY` to
+the relay key in the client environment.
+
+```toml
+[model_providers.pengepul]
+name = "Pengepul"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "PENGEPUL_API_KEY"
+wire_api = "responses"
+supports_websockets = true
+```
+
+A Codex WebSocket carries one conversation and one response at a time.
+The relay connects to Codex on the first `response.create` and reuses that
+connection for prewarm and subsequent turns. If the account changes or the
+connection drops, reconnect with the full history. The relay never retries a
+submitted turn on another account. Set `supports_websockets = false` for SSE.
+
 ## Commands
 
 ```sh
@@ -279,7 +300,7 @@ connections and gives the requests in flight up to 15 s to finish, then exits.
 
 ## Reference
 
-Routes: `POST /v1/messages`, `POST /v1/chat/completions`, `POST /v1/responses`,
+Routes: `GET /v1/responses` (Codex WebSocket upgrade), `POST /v1/messages`, `POST /v1/chat/completions`, `POST /v1/responses`,
 `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /admin/accounts`,
 `GET /admin/status`, `GET /admin/usage?days=30`, `POST /admin/reload`,
 `POST /admin/accounts/disable`, `POST /admin/accounts/enable`, and `GET /health`

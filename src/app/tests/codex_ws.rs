@@ -1,0 +1,149 @@
+use super::{admin_state, test_config, token};
+use crate::{tokens::save_token, types::ProviderId};
+use axum::{Router, http::StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{
+    accept_hdr_async, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest, handshake::server::Request},
+};
+
+#[tokio::test]
+async fn codex_socket_reuses_one_authenticated_connection_across_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut credential = token("test@example.org", "upstream-key", "2099-01-01T00:00:00Z");
+    credential.provider = ProviderId::codex();
+    save_token(tmp.path(), &credential).unwrap();
+    let state = admin_state(tmp.path(), test_config(tmp.path().into()));
+    let vendor = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("ws://{}/responses", vendor.local_addr().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/v1/responses", super::super::codex_ws::route(target))
+        .with_state(state.clone());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(
+        matches!(connect_async(&url).await, Err(Error::Http(r)) if r.status() == StatusCode::UNAUTHORIZED)
+    );
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("authorization", "Bearer sk-test".parse().unwrap());
+    req.headers_mut()
+        .insert("session-id", "session-a".parse().unwrap());
+    req.headers_mut()
+        .insert("thread-id", "thread-a".parse().unwrap());
+    let (mut invalid, _) = connect_async(req.clone()).await.unwrap();
+    let other =
+        json!({"type":"response.create", "model":"anthropic/claude-sonnet-4-6", "input":[]});
+    invalid
+        .send(Message::text(other.to_string()))
+        .await
+        .unwrap();
+    let rejected = invalid.next().await.unwrap().unwrap();
+    let error: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["status"], 400);
+    let (mut client, _) = connect_async(req).await.unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = vendor.accept().await.unwrap();
+        #[expect(
+            clippy::result_large_err,
+            reason = "tungstenite fixes the handshake callback error type"
+        )]
+        let mut upstream = accept_hdr_async(tcp, |req: &Request, res| {
+            assert_eq!(req.headers()["authorization"], "Bearer upstream-key");
+            assert_eq!(req.headers()["session-id"], "session-a");
+            assert_eq!(req.headers()["thread-id"], "thread-a");
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        for n in 0..3 {
+            let frame = upstream.next().await.unwrap().unwrap();
+            let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["prompt_cache_key"], "session-a");
+            if n == 0 {
+                assert_eq!(body["generate"], false);
+            }
+            if n == 2 {
+                assert_eq!(body["previous_response_id"], "resp_1");
+            }
+            let done = json!({"type":"response.completed","response":{"id":format!("resp_{n}"),"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":2}}});
+            upstream
+                .send(Message::text(done.to_string()))
+                .await
+                .unwrap();
+        }
+    });
+    for n in 0..3 {
+        let mut body = json!({"type":"response.create","model":"codex/gpt-6.3-astra","input":[]});
+        if n == 0 {
+            body["generate"] = json!(false);
+        }
+        if n == 2 {
+            body["previous_response_id"] = json!("resp_1");
+        }
+        client.send(Message::text(body.to_string())).await.unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(4), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(
+            response["response"]["id"],
+            format!("resp_{n}"),
+            "{response}"
+        );
+    }
+    server.await.unwrap();
+    let close = tokio::time::timeout(std::time::Duration::from_secs(3), client.next())
+        .await
+        .unwrap();
+    assert!(matches!(close, Some(Ok(Message::Close(_))) | None));
+    let snapshots = state.account_managers.codex.lock().await.snapshots();
+    assert_eq!(snapshots[0]["totalCacheReadInputTokens"], 240);
+    assert_eq!(snapshots[0]["totalInputTokens"], 60);
+    relay.abort();
+}
+
+#[test]
+fn codex_native_responses_preserve_tools_and_reasoning() {
+    use super::super::{ProviderKind, RequestRoute, upstream_request_body};
+    let request = json!({
+        "model": "codex/gpt-6.3-astra",
+        "input": [{"type":"reasoning", "encrypted_content":"opaque"}],
+        "include": ["reasoning.encrypted_content"],
+        "parallel_tool_calls": true,
+        "max_output_tokens": 128_000,
+        "prompt_cache_retention": "24h",
+        "prompt_cache_key": "key-a"
+    });
+    let body = upstream_request_body(
+        ProviderKind::Codex,
+        RequestRoute::Responses,
+        &request,
+        "gpt-6.3-astra",
+    );
+    for key in [
+        "parallel_tool_calls",
+        "max_output_tokens",
+        "input",
+        "include",
+        "prompt_cache_key",
+    ] {
+        assert_eq!(body[key], request[key]);
+    }
+    assert!(body.get("prompt_cache_retention").is_none());
+    let mut headers = std::collections::BTreeMap::new();
+    super::super::codex_ws::session_headers(
+        &mut headers,
+        &std::collections::BTreeMap::new(),
+        &body,
+    );
+    assert_eq!(headers["session-id"], "key-a");
+    assert_eq!(headers["x-client-request-id"], "key-a");
+}

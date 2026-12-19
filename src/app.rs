@@ -1,3 +1,5 @@
+mod codex_ws;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -98,14 +100,7 @@ pub struct UpstreamRequest {
 impl UpstreamRequest {
     fn codex_response_headers(&self, stream: bool) -> BTreeMap<String, String> {
         let mut headers = codex_headers(&self.account, stream, &self.config);
-        if let Some(session) = self
-            .request_headers
-            .get("x-session-id")
-            .filter(|id| !id.trim().is_empty())
-        {
-            headers.insert("session-id".into(), session.clone());
-            headers.insert("x-client-request-id".into(), session.clone());
-        }
+        codex_ws::session_headers(&mut headers, &self.request_headers, &self.body);
         headers
     }
 }
@@ -755,7 +750,13 @@ pub fn create_app_with_upstream(config: Config, upstream: Arc<dyn UpstreamClient
     let api = Router::new()
         .route("/models", get(models))
         .route("/chat/completions", post(chat_completions))
-        .route("/responses", post(responses))
+        .route(
+            "/responses",
+            post(responses).merge(codex_ws::route(format!(
+                "{}{CODEX_RESPONSES_PATH}",
+                CODEX_BASE_URL.replacen("https:", "wss:", 1)
+            ))),
+        )
         .route("/messages", post(messages))
         .route("/messages/count_tokens", post(count_tokens));
     // Compressed only here. These payloads are tens of kilobytes of JSON and a
@@ -2095,7 +2096,12 @@ async fn resolve_route_request(
     Ok(ResolvedRequest {
         model,
         client_wants_stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-        conversation: conversation_key(headers, body, route),
+        conversation: if provider.kind == ProviderKind::Codex {
+            codex_ws::session(headers)
+                .map_or_else(|| conversation_key(headers, body, route), str::to_owned)
+        } else {
+            conversation_key(headers, body, route)
+        },
         provider,
     })
 }
@@ -2606,7 +2612,8 @@ async fn route_codex_request(
 ) -> Response {
     let model = request.model.as_str();
     let client_wants_stream = request.client_wants_stream;
-    let body = upstream_request_body(ProviderKind::Codex, route, body, model);
+    let mut body = upstream_request_body(ProviderKind::Codex, route, body, model);
+    codex_ws::cache_key(&mut body, headers);
     if client_wants_stream {
         return match state
             .upstream
@@ -4690,14 +4697,16 @@ fn upstream_request_body(
     if provider != ProviderKind::Codex {
         return body;
     }
-    // Codex takes the Responses dialect with its own shape on top: it is
-    // streamed whatever the client asked for, and rejects two fields the
-    // translation is free to have produced.
+    // Translated requests can contain limits the Codex backend rejects.
     let mut normalized = normalize_codex_responses_body(&body);
     if let Some(object) = normalized.as_object_mut() {
         object.insert("stream".to_string(), Value::Bool(true));
-        object.remove("max_output_tokens");
-        object.remove("parallel_tool_calls");
+        if route != RequestRoute::Responses {
+            object.remove("max_output_tokens");
+            object.remove("parallel_tool_calls");
+        }
+        object.remove("prompt_cache_retention");
+        object.remove("prompt_cache_options");
     }
     normalized
 }
@@ -5158,6 +5167,7 @@ fn required_model(body: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    mod codex_ws;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -6499,9 +6509,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_requests_carry_only_the_explicit_pi_session() {
+    fn codex_requests_never_send_local_prefix_hashes() {
         let mut request = UpstreamRequest {
-            body: json!({"prompt_cache_key": "cache-only"}),
+            body: json!({}),
             request_headers: BTreeMap::new(),
             account: generic_account("fixture"),
             config: Arc::new(test_config(std::path::PathBuf::new())),
