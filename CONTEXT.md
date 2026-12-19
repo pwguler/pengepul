@@ -39,7 +39,7 @@ _Avoid_: default max tokens, output cap, max tokens fallback
 ### Accounts
 
 **Account**:
-One authorized identity at a provider, keyed by email (or by a derived label for static-key providers), holding the credential pengepul rotates through and the usage and failure record kept against it. The identity and its record outlive the credential: a removed credential file removes the way to serve, not the account, which stays listed and counted — in `status`, in `usage` and in `accounts` — as one that cannot serve, printed `unavailable` in rich and plain alike.
+One authorized identity at a provider, keyed by email (or by a derived label for static-key providers), holding the credential pengepul rotates through and the usage and failure record kept against it. The identity and its record outlive the credential: a removed credential file removes the way to serve, not the account, which stays listed and counted — in `status`, in `usage` and in `accounts --all` — as one that cannot serve, printed `unavailable` in rich and plain alike.
 _Avoid_: credential, token, token file, snapshot
 
 **Project**:
@@ -62,8 +62,12 @@ _Avoid_: backoff, lockout, unavailable, cooling down
 The wait a vendor names on a 429 or 503: `retry-after-ms`, or `retry-after` as seconds or an HTTP date. The relay takes it as the length of the Cooldown that failure earns when it is longer than what the duration policy sets, capped at a day so a nonsense value cannot park an account for good. It never shortens a Cooldown, never applies to a Pool of one, and never rewrites the reason of a Reauth whose Cooldown is running; another status's hint is ignored. It sets the Cooldown and nothing else: the relay passes no upstream header on to the client.
 _Avoid_: retry-after, rate-limit reset, backoff hint
 
+**Enabled Account**:
+An Account with a credential that the operator has left in its Pool. It appears in `accounts` even during a Cooldown or Reauth.
+_Avoid_: active, available
+
 **Disabled**:
-An Account the operator has taken out of its Pool, held out of Rotation and Failover until the operator enables it again; no success and no passage of time clears it. Its credential is intact and renamed `<account>.json.disabled` beside the others, which is the whole of the state: it survives restarts, and it ends when the operator runs `pengepul accounts enable`, logs the account in afresh, or renames the file back by hand and reloads. It is counted and listed like any other Account, printed `disabled`. A Pool whose only enabled Account sits beside Disabled ones is a Pool of one for Cooldown purposes (ADR-0027).
+An Account the operator has taken out of its Pool, held out of Rotation and Failover until the operator enables it again; no success and no passage of time clears it. Its credential is intact and renamed `<account>.json.disabled` beside the others, which is the whole of the state: it survives restarts, and it ends when the operator runs `pengepul accounts enable`, logs the account in afresh, or renames the file back by hand and reloads. The full list in `accounts --all` marks it `disabled`. A Pool whose only enabled Account sits beside Disabled ones is a Pool of one for Cooldown purposes (ADR-0027).
 _Avoid_: dead, paused, parked, retired, off
 
 **Priority**:
@@ -71,7 +75,7 @@ An integer an Account carries inside its **Pool**, deciding the order **Rotation
 _Avoid_: weight, rank, share, quota, plan tier
 
 **Rotation**:
-The policy by which each new conversation is handed a serving Account of its **Pool**, and a conversation already holding a cached prefix stays on its Account. A Pool rotates by **Priority** unless `rotation:` sets it to **Round-robin**, which keeps every Priority and reads none: by Priority, a new conversation takes the serving Account of smallest Priority, then the one whose weekly quota window (`7d`) resets soonest as the vendor reads it (ADR-0030), an Account with no known weekly reset last, and the Account key as the last tie, so the choice is deterministic. An Account can serve unless it is on **Cooldown**, **Disabled**, or has no credential; near-exhausted quota never passes one over, and only those states hand the request to the next Account in the Pool's order. It prefers the account that already holds a conversation's cached prefix, even one of lower Priority or out of turn, and even after a preferred Account recovers, and falls back at the next selection whenever that Account cannot serve — availability outranks cache locality, and cache locality outranks the Pool's order (ADR-0017, ADR-0031, ADR-0033). The preference is keyed by the session a harness names — a session header, or the `prompt_cache_key` its body carries — or by a hash of the request's cacheable prefix when it names none.
+The policy by which each new conversation is handed a serving Account of its **Pool**, and a conversation already holding a cached prefix stays on its Account. A Pool rotates by **Priority** unless `rotation:` sets it to **Round-robin**, which keeps every Priority and reads none: by Priority, a new conversation takes the serving Account of smallest Priority, then (except for Codex) the one whose weekly quota window (`7d`) resets soonest as the vendor reads it (ADR-0030), an Account with no known weekly reset last, and the Account key as the last tie, so the choice is deterministic. An Account can serve unless it is on **Cooldown**, **Disabled**, or has no credential; near-exhausted quota never passes one over, and only those states hand the request to the next Account in the Pool's order. It prefers the account that already holds a conversation's cached prefix, even one of lower Priority or out of turn, and even after a preferred Account recovers, and falls back at the next selection whenever that Account cannot serve — availability outranks cache locality, and cache locality outranks the Pool's order (ADR-0017, ADR-0031, ADR-0033). The preference is keyed by the session a harness names — a session header, or the `prompt_cache_key` its body carries — or by a hash of the request's cacheable prefix when it names none.
 _Avoid_: load balancing, sticky windows, account selection
 
 **Round-robin**:

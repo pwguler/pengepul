@@ -1051,27 +1051,25 @@ impl AccountManager {
     pub fn quota_candidates(&self, fresh_seconds: i64, now: i64) -> Vec<String> {
         self.order
             .iter()
-            .filter(|email| {
-                let Some(state) = self.accounts.get(*email) else {
-                    return false;
-                };
-                if state.reauth {
-                    return false;
-                }
-                match self.quota.get(*email) {
-                    None => true,
-                    Some(snapshot) => {
-                        snapshot
-                            .windows
-                            .values()
-                            .any(|window| crate::quota::rolled(window, now))
-                            || crate::quota::observed_epoch(snapshot)
-                                .is_none_or(|observed| now - observed >= fresh_seconds)
-                    }
-                }
-            })
+            .filter(|email| self.quota_due(email, fresh_seconds, now))
             .cloned()
             .collect()
+    }
+
+    // The poll loop can spend time waiting on other accounts after it
+    // reads the candidate list. Check again before using the credential.
+    pub(crate) fn quota_due(&self, email: &str, fresh_seconds: i64, now: i64) -> bool {
+        self.accounts
+            .get(email)
+            .is_some_and(|state| !state.disabled && !state.reauth)
+            && self.quota.get(email).is_none_or(|snapshot| {
+                snapshot
+                    .windows
+                    .values()
+                    .any(|window| crate::quota::rolled(window, now))
+                    || crate::quota::observed_epoch(snapshot)
+                        .is_none_or(|t| now.saturating_sub(t) >= fresh_seconds)
+            })
     }
 
     /// Snapshot every account's quota to `quota.json`. Write failures are
@@ -1128,6 +1126,9 @@ impl AccountManager {
                     json!(cooldown_remaining == 0.0 && !state.disabled),
                 );
                 fields.insert("disabled".to_string(), json!(state.disabled));
+                if state.reauth {
+                    fields.insert("reauth".to_string(), Value::Bool(true));
+                }
                 fields.insert(
                     "cooldownUntil".to_string(),
                     json!(if cooldown_remaining == 0.0 {
@@ -1239,6 +1240,11 @@ impl AccountManager {
     /// all, and it reads the reset, never the utilization: near-exhausted quota is not a
     /// reason to leave an Account (AC-3).
     fn weekly_reset(&self, email: &str, now: f64) -> Option<i64> {
+        // Codex quota is informational. Observing the weekly window must
+        // not change the established account-key tie break.
+        if self.provider.kind == ProviderKind::Codex {
+            return None;
+        }
         let window = self.quota.get(email)?.windows.get(WINDOW_WEEK)?;
         if rolled(window, epoch_seconds(now)) {
             return None;

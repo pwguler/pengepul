@@ -290,6 +290,18 @@ impl From<AccountsCommand> for AccountToggle {
     }
 }
 
+#[derive(Debug, clap::Args)]
+struct AccountList {
+    #[arg(long)]
+    reload: bool,
+    /// show each account's per-model breakdown
+    #[arg(short, long)]
+    verbose: bool,
+    /// include disabled accounts and records without credentials
+    #[arg(long)]
+    all: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// start the API relay
@@ -339,16 +351,13 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// show loaded provider accounts, or disable or enable one
+    /// show enabled accounts, or disable or enable one
     #[command(args_conflicts_with_subcommands = true)]
     Accounts {
         #[arg(long = "config")]
         command_config: Option<PathBuf>,
-        #[arg(long)]
-        reload: bool,
-        /// show each account's per-model breakdown
-        #[arg(short, long)]
-        verbose: bool,
+        #[command(flatten)]
+        options: AccountList,
         #[command(subcommand)]
         action: Option<AccountsCommand>,
     },
@@ -489,15 +498,13 @@ pub fn run_with_env(
         }
         Some(Command::Accounts {
             command_config,
-            reload,
-            verbose,
+            options,
             action,
         }) => {
             accounts(
                 root_env.with_override(command_config.as_deref()),
                 action,
-                reload,
-                verbose,
+                &options,
                 runtime,
                 &mut output,
                 style,
@@ -689,8 +696,7 @@ fn status(
 fn accounts(
     env: CommandEnv<'_>,
     action: Option<AccountsCommand>,
-    reload: bool,
-    verbose: bool,
+    options: &AccountList,
     runtime: &mut impl CliRuntime,
     output: &mut Output,
     style: Style,
@@ -701,15 +707,42 @@ fn accounts(
     let config = env.load()?;
     let base_url = base_url(&config);
     let api_key = first_api_key(&config)?;
-    if reload {
+    if options.reload {
         runtime.reload_accounts(&base_url, &api_key)?;
         output.line("reloaded accounts");
     }
-    let accounts = runtime.accounts(&base_url, &api_key)?;
+    let mut accounts = runtime.accounts(&base_url, &api_key)?;
+    if let Some(providers) = accounts.get_mut("providers").and_then(Value::as_object_mut) {
+        providers.retain(|_, pool| {
+            let Some(rows) = pool.get_mut("accounts").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            // Disabled records and missing credentials are distinct from a
+            // credential with a cooldown deadline, including a reauth hold.
+            if !options.all {
+                rows.retain(|row| {
+                    row["disabled"] != true
+                        && (row["available"] != false
+                            || row["reauth"] == true
+                            || row["cooldownUntil"].as_f64().is_some_and(|t| t > 0.))
+                });
+            }
+            let count = rows.len();
+            pool["account_count"] = Value::from(count);
+            count > 0
+        });
+        if providers.is_empty() {
+            output.line(if options.all {
+                "no accounts"
+            } else {
+                "no enabled accounts (use --all to show all accounts)"
+            });
+        }
+    }
     let now = unix_now();
     match style {
-        Style::Plain => print_accounts(&accounts, output, now, verbose),
-        Style::Rich => print_pool_rich(&accounts, output, now, verbose),
+        Style::Plain => print_accounts(&accounts, output, now, options.verbose),
+        Style::Rich => print_pool_rich(&accounts, output, now, options.verbose),
     }
     Ok(())
 }

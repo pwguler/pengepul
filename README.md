@@ -34,8 +34,8 @@ pengepul serve --host 0.0.0.0 --port 8317 # reachable across your network
 
 Log in more than once per provider to pool accounts; each new conversation goes to the
 account of smallest `priority:` (default `0`, smaller is preferred), then to the one whose
-weekly quota resets soonest — an account with no reading sorts last, and the account key breaks
-the final tie — and a conversation already running stays on the account that holds its cache
+weekly quota resets soonest. Accounts without a reading sort last. Codex skips the weekly
+comparison. The account key breaks the final tie. A conversation stays on the account that holds its cache
 while that account can serve. A pool set to round-robin (`rotation: { anthropic: round-robin }`
 in `config.yaml`) reads no `priority:` and hands each new conversation to the next account in
 turn instead. A grok
@@ -336,6 +336,20 @@ Optional persistence saves hashed identifiers and cooldown state in
 `codex/routing.cds` under the auth directory. Session bindings and weighted
 credits reset on restart.
 
+## Account visibility and quota
+
+`pengepul accounts` lists accounts with an enabled credential. It keeps accounts
+on cooldown or waiting for login visible and omits empty providers. Use
+`pengepul accounts --all` to include disabled accounts and usage records whose
+credential file is gone. Both views accept `-v` for per-model usage and
+`--reload` to reread accounts. The admin API, status and usage keep all records.
+
+Codex bars show the percentage **used** in the five-hour and weekly windows.
+A missing or expired reading shows `n/a`. Some plans report only a weekly limit.
+The relay reads Codex response headers and rate limit events. With `quota.poll`
+enabled, it also checks the usage endpoint for idle accounts according to
+`quota.poll-minutes` (default 15). Listing accounts reads the saved observations.
+
 ## Commands
 
 ```sh
@@ -344,7 +358,8 @@ pengepul login --provider anthropic # authorize an account in a browser (--provi
 pengepul login --provider groq --key $KEY # save a static key for a configured provider
 pengepul login --provider groq --base-url $URL --key $KEY # register a new OpenAI-compatible provider and save its key
 pengepul status # health of the running relay: build, uptime, what each pool can serve
-pengepul accounts # loaded accounts with quota bars (-v per model, --reload re-reads from disk)
+pengepul accounts # enabled accounts, including cooldown and reauth
+pengepul accounts --all # also show disabled accounts and records without credentials
 pengepul accounts disable|enable <id> # take an account out of its pool, or put it back and clear its cooldown
 pengepul usage # the relay's numbers: 30-day trend, all-time peak, total, requests, tokens
 pengepul update # install the most recent release (--check only reports)

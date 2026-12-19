@@ -703,7 +703,12 @@ fn accounts_renders_panels_with_detail_lines_on_a_tty() {
         ..FakeRuntime::default()
     };
 
-    let outcome = run_style(&["accounts"], tmp.path(), &mut runtime, Style::Rich);
+    let outcome = run_style(
+        &["accounts", "--all"],
+        tmp.path(),
+        &mut runtime,
+        Style::Rich,
+    );
 
     let stdout = outcome.stdout.clone();
     let visible = strip_ansi(&stdout);
@@ -975,7 +980,7 @@ fn accounts_detail_prints_usage_and_cooldown_per_account() {
         ..FakeRuntime::default()
     };
 
-    let outcome = run(&["accounts"], tmp.path(), &mut runtime);
+    let outcome = run(&["accounts", "--all"], tmp.path(), &mut runtime);
 
     let stdout = outcome.stdout.clone();
     // Account header keeps its legacy shape; the cooldown account reads
@@ -5548,7 +5553,7 @@ fn a_removed_keys_record_is_listed_by_accounts_as_usual() {
         ..FakeRuntime::default()
     };
 
-    let accounts = run(&["accounts"], tmp.path(), &mut runtime);
+    let accounts = run(&["accounts", "--all"], tmp.path(), &mut runtime);
     assert_eq!(accounts.code, 0);
     assert!(
         accounts.stdout.contains("commandcode: 2 accounts\n"),
@@ -5573,7 +5578,12 @@ fn a_removed_keys_record_is_listed_by_accounts_as_usual() {
         accounts_payload: Some(payload_with_a_removed_key()),
         ..FakeRuntime::default()
     };
-    let rich = run_style(&["accounts"], tmp.path(), &mut runtime, Style::Rich);
+    let rich = run_style(
+        &["accounts", "--all"],
+        tmp.path(),
+        &mut runtime,
+        Style::Rich,
+    );
     assert_eq!(rich.code, 0);
     let visible = strip_ansi(&rich.stdout);
     assert!(
@@ -6141,7 +6151,8 @@ fn a_disabled_account_reads_disabled() {
             accounts_payload: Some(payload.clone()),
             ..FakeRuntime::default()
         };
-        let visible = strip_ansi(&run_style(&["accounts"], tmp.path(), &mut runtime, style).stdout);
+        let visible =
+            strip_ansi(&run_style(&["accounts", "--all"], tmp.path(), &mut runtime, style).stdout);
         let row = visible
             .lines()
             .find(|line| line.contains("key-1"))
@@ -6649,5 +6660,72 @@ fn accounts_prints_quota_bars_in_the_rich_panel() {
         if is_quota_row(line) {
             assert!(!line.contains('…'), "a quota row clipped: {line}");
         }
+    }
+}
+
+#[test]
+fn accounts_default_filters_inactive_and_all_restores_them() {
+    let tmp = tempdir().unwrap();
+    write_config(tmp.path(), "127.0.0.1", 8317);
+    for style in [Style::Plain, Style::Rich] {
+        let mut payload = every_state_pool();
+        payload["providers"]["codex"] = json!({"account_count":2,"accounts":[
+          {"email":"test@x.com","available":true,"quota":{"windows":{"week":{"usedPct":32,"resetsAt":instant_in(3600)}}}},
+          {"email":"auth@x.com","available":false,"reauth":true,"cooldownUntil":soon(86400.)}
+        ]});
+        for all in [false, true] {
+            let mut runtime = FakeRuntime {
+                rich: style == Style::Rich,
+                accounts_payload: Some(payload.clone()),
+                ..FakeRuntime::default()
+            };
+            let mut args = vec!["accounts", "-v", "--reload"];
+            if all {
+                args.push("--all");
+            }
+            let out = strip_ansi(&run_style(&args, tmp.path(), &mut runtime, style).stdout);
+            for key in [
+                "ok@x.com",
+                "cool@x.com",
+                "key-1",
+                "test@x.com",
+                "login required",
+                "32%",
+                "n/a",
+            ] {
+                assert!(out.contains(key), "{key}: {out}");
+            }
+            assert!(
+                out.find("auth@x.com").unwrap() < out.find("test@x.com").unwrap(),
+                "{out}"
+            );
+            assert_eq!(out.contains("off@x.com"), all, "{out}");
+            assert_eq!(out.contains("gone@x.com"), all, "{out}");
+            assert!(
+                out.contains(if all { "5 accounts" } else { "3 accounts" }),
+                "{out}"
+            );
+            assert!(!out.contains("deepseek"));
+        }
+    }
+}
+
+#[test]
+fn accounts_explains_when_only_disabled_accounts_remain() {
+    let tmp = tempdir().unwrap();
+    write_config(tmp.path(), "127.0.0.1", 8317);
+    for style in [Style::Plain, Style::Rich] {
+        let mut runtime = FakeRuntime {
+            rich: style == Style::Rich,
+            accounts_payload: Some(
+                json!({"providers":{"codex":{"account_count":1,"accounts":[{"email":"held","disabled":true,"available":false}]}}}),
+            ),
+            ..FakeRuntime::default()
+        };
+        let out = strip_ansi(&run_style(&["accounts"], tmp.path(), &mut runtime, style).stdout);
+        assert!(
+            out.contains("no enabled accounts") && out.contains("--all") && !out.contains("held"),
+            "{out}"
+        );
     }
 }

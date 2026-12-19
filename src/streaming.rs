@@ -355,6 +355,14 @@ pub fn sse(data: &Value, event: Option<&str>) -> String {
 ///
 /// Returns an error when the SSE bytes are not valid UTF-8.
 pub fn responses_sse_to_payload(chunks: &[&[u8]], model: &str) -> Result<Value> {
+    observe_responses_sse(chunks, model, |_, _| {})
+}
+
+pub(crate) fn observe_responses_sse(
+    chunks: &[&[u8]],
+    model: &str,
+    mut observe: impl FnMut(&str, &Value),
+) -> Result<Value> {
     let events = parse_sse_events(chunks)?;
     let mut drain = ResponsesDrain {
         status: "completed".to_string(),
@@ -368,6 +376,7 @@ pub fn responses_sse_to_payload(chunks: &[&[u8]], model: &str) -> Result<Value> 
         let Ok(data) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
+        observe(&event, &data);
         update_responses_drain(&mut drain, &event, &data);
     }
     Ok(response_payload_from_drain(&drain, model))
