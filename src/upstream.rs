@@ -1060,8 +1060,9 @@ pub fn generic_headers(account: &AvailableAccount) -> BTreeMap<String, String> {
 /// 400 `MissingSessionID`, so a chat to an `opencode.ai` host also names the conversation it
 /// belongs to in `x-opencode-session`: a hash of the conversation key, the same on every turn
 /// of a conversation, and a valid header value whatever the client named its session. It is
-/// the one vendor rule on this path; every other configured endpoint is sent
-/// [`generic_headers`] alone.
+/// a vendor rule on this path. Command Code also requires the client-named
+/// session, sent unchanged in `CommandCode-Session-Id`. Other endpoints receive
+/// only [`generic_headers`].
 #[must_use]
 pub fn generic_chat_headers(
     account: &AvailableAccount,
@@ -1071,8 +1072,28 @@ pub fn generic_chat_headers(
     let mut headers = generic_headers(account);
     if is_opencode_host(base_url) {
         headers.insert("x-opencode-session".to_string(), sha256_hex(conversation));
+    } else if is_commandcode_host(base_url) && valid_commandcode_session(conversation) {
+        headers.insert(
+            "CommandCode-Session-Id".to_string(),
+            conversation.to_string(),
+        );
     }
     headers
+}
+
+/// Match the actual API host, not the configured provider alias or a lookalike domain.
+pub(crate) fn is_commandcode_host(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.commandcode.ai")
+}
+
+/// Command Code accepts printable ASCII up to 256 characters; a blank is not a session.
+pub(crate) fn valid_commandcode_session(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.len() <= 256
+        && id.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 /// Whether `base_url` points at `OpenCode`'s own host: `opencode.ai` or a subdomain of it.
