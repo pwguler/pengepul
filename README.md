@@ -114,6 +114,17 @@ Configured endpoints speak Chat Completions and hand each new conversation to th
 smallest `priority:`, or in turn under `rotation:`, with the same failure handling as
 subscription providers.
 
+For Command Code (`https://api.commandcode.ai/provider/v1`), supply a stable session ID
+on every request. Pengepul accepts `CommandCode-Session-Id` or the [documented agent
+headers](https://commandcode.ai/docs/provider#session-id), including Pi's `x-session-id`
+and `x-session-affinity`. An explicit body `session_id`, `sessionId` or
+`prompt_cache_key` is a fallback. The relay uses that same ID for account affinity and
+forwards it in `CommandCode-Session-Id` on every upstream attempt, including streaming.
+A missing or invalid session receives HTTP 400 before any upstream request; other
+configured providers are unchanged. Reuse the ID across turns and retries, and create
+a fresh ID for each new conversation. No extra Pi configuration is needed when using
+`@pwguler/pi-pengepul-provider` with its current affinity settings.
+
 `/v1/models` advertises what each endpoint's own `/models` publishes under these fields:
 `context_window`, `context_length` or vLLM's `max_model_len`; `max_output_tokens`;
 `input_modalities`; `reasoning`; and `pricing` as `*_per_million` rates. For models it
