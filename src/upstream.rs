@@ -1091,9 +1091,7 @@ pub(crate) fn is_commandcode_host(base_url: &str) -> bool {
 
 /// Command Code accepts printable ASCII up to 256 characters; a blank is not a session.
 pub(crate) fn valid_commandcode_session(id: &str) -> bool {
-    !id.trim().is_empty()
-        && id.len() <= 256
-        && id.bytes().all(|b| (b' '..=b'~').contains(&b))
+    !id.trim().is_empty() && id.len() <= 256 && id.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 /// Whether `base_url` points at `OpenCode`'s own host: `opencode.ai` or a subdomain of it.
