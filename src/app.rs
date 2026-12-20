@@ -59,7 +59,8 @@ use crate::upstream::{
     anthropic_headers, anthropic_messages_wire, anthropic_usage_headers, antigravity_envelope,
     antigravity_headers, antigravity_headers_for, antigravity_retry_delay, antigravity_unwrap,
     codex_headers, generic_base_url, generic_chat_headers, generic_headers, grok_chat_headers,
-    learn_grok_client_version, normalize_codex_responses_body, resolve_beta,
+    is_commandcode_host, learn_grok_client_version, normalize_codex_responses_body, resolve_beta,
+    valid_commandcode_session,
 };
 use crate::utils::now_iso;
 use crate::utils::sha256_hex;
@@ -88,7 +89,7 @@ pub struct UpstreamRequest {
     /// The conversation the request belongs to, by the key Rotation prefers an Account by:
     /// the session the harness named, its `prompt_cache_key`, or a hash of its cacheable
     /// prefix. A chat call to an `opencode.ai` host sends a hash of it as
-    /// `x-opencode-session`.
+    /// `x-opencode-session`; Command Code sends the explicitly named session unchanged.
     pub conversation: String,
     /// How an anthropic Messages request uses a message thread. `body` is the conversation
     /// whole either way; what is sent of it, and under which beta set, is the Upstream
@@ -2170,16 +2171,30 @@ async fn resolve_route_request(
             crate::accounts::routing::Route::new(&model, prefixed.map(|(p, _)| p), headers, body)
         });
     check_fallback_models(state, &provider, body)?;
+    let commandcode = provider.kind == ProviderKind::Generic
+        && matches!(route, RequestRoute::Chat | RequestRoute::Messages)
+        && generic_base_url(&state.config, &provider.id)
+            .is_some_and(|base_url| is_commandcode_host(&base_url));
+    let conversation = if commandcode {
+        commandcode_session(headers, body).ok_or_else(|| {
+            AppError::provider(
+                StatusCode::BAD_REQUEST,
+                "Command Code requires a stable session ID (1–256 printable ASCII characters)",
+                "session_id_required",
+                provider.clone(),
+            )
+        })?
+    } else if provider.kind == ProviderKind::Codex {
+        codex_ws::session(headers)
+            .map_or_else(|| conversation_key(headers, body, route), str::to_owned)
+    } else {
+        conversation_key(headers, body, route)
+    };
     Ok(ResolvedRequest {
         routing,
         model,
         client_wants_stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-        conversation: if provider.kind == ProviderKind::Codex {
-            codex_ws::session(headers)
-                .map_or_else(|| conversation_key(headers, body, route), str::to_owned)
-        } else {
-            conversation_key(headers, body, route)
-        },
+        conversation,
         provider,
     })
 }
@@ -3385,6 +3400,34 @@ fn named_session(headers: &HeaderMap, body: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|key| !key.trim().is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Command Code's accepted session headers, in upstream precedence order. Prefer
+/// a named session over a body cache key; never use the inferred prefix hash,
+/// which can change as the opening turn grows or collide across conversations.
+fn commandcode_session(headers: &HeaderMap, body: &Value) -> Option<String> {
+    let session = [
+        "commandcode-session-id",
+        "x-claude-code-session-id",
+        "session-id",
+        "session_id",
+        "x-session-affinity",
+        "x-deepseek-harness-session-id",
+        "agent-session-id",
+        "x-session-id",
+    ]
+    .into_iter()
+    .find_map(|name| header_str(headers, name))
+    .or_else(|| {
+        ["session_id", "sessionId", "prompt_cache_key"]
+            .into_iter()
+            .find_map(|name| {
+                body.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+            })
+    })?;
+    valid_commandcode_session(session).then(|| session.to_owned())
 }
 
 /// The bytes a conversation's prompt cache is keyed on, canonicalized: the system
@@ -7007,9 +7050,11 @@ mod tests {
         assert_eq!(reasoning, [Some(true), None]);
     }
 
-    /// A local chat-completions upstream that records the `x-opencode-session` each chat
+    /// A local chat-completions upstream that records the requested session header each chat
     /// carried, and answers plain or streamed as the body asks.
-    async fn serve_chat() -> (std::net::SocketAddr, Arc<Mutex<Vec<Option<String>>>>) {
+    async fn serve_chat(
+        session_header: &'static str,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<Option<String>>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
@@ -7024,7 +7069,7 @@ mod tests {
                     async move {
                         seen.lock().expect("sessions lock").push(
                             headers
-                                .get("x-opencode-session")
+                                .get(session_header)
                                 .and_then(|value| value.to_str().ok())
                                 .map(ToOwned::to_owned),
                         );
@@ -7063,7 +7108,7 @@ mod tests {
     async fn only_an_opencode_host_is_told_the_conversation() {
         use futures_util::TryStreamExt as _;
 
-        let (addr, sessions) = serve_chat().await;
+        let (addr, sessions) = serve_chat("x-opencode-session").await;
         let client = super::HttpUpstreamClient {
             client: reqwest::Client::builder()
                 .resolve("opencode.ai", addr)
@@ -7150,6 +7195,78 @@ mod tests {
         assert_eq!(
             elsewhere, &None,
             "an endpoint off opencode.ai was told the conversation"
+        );
+    }
+
+    #[tokio::test]
+    async fn commandcode_receives_the_same_session_on_plain_and_streamed_chats() {
+        use futures_util::TryStreamExt as _;
+
+        let (addr, sessions) = serve_chat("commandcode-session-id").await;
+        let client = super::HttpUpstreamClient {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .resolve("api.commandcode.ai", addr)
+                .resolve("openrouter.ai", addr)
+                .build()
+                .expect("an HTTP client"),
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path().to_path_buf());
+        for (name, host) in [
+            ("commandcode", "api.commandcode.ai"),
+            ("openrouter", "openrouter.ai"),
+        ] {
+            config.providers.insert(
+                name.to_string(),
+                crate::config::ConfiguredProvider {
+                    base_url: format!("http://{host}:{}/v1", addr.port()),
+                    models: BTreeMap::new(),
+                },
+            );
+        }
+        let config = Arc::new(config);
+        let chat = |name: &str, stream: bool, conversation: &str| UpstreamRequest {
+            body: json!({
+                "model": "m",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            request_headers: BTreeMap::new(),
+            account: generic_account(name),
+            config: Arc::clone(&config),
+            conversation: conversation.to_string(),
+            threading: super::Threading::Plain,
+        };
+        client
+            .generic_chat(chat("commandcode", false, "session-a"))
+            .await
+            .expect("plain chat");
+        let streamed = client
+            .generic_chat_stream(chat("commandcode", true, "session-a"))
+            .await
+            .expect("streamed chat");
+        streamed
+            .body
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("stream body");
+        client
+            .generic_chat(chat("commandcode", false, "session-b"))
+            .await
+            .expect("another conversation");
+        client
+            .generic_chat(chat("openrouter", false, "session-a"))
+            .await
+            .expect("unrelated upstream");
+        assert_eq!(
+            *sessions.lock().expect("sessions lock"),
+            [
+                Some("session-a".to_string()),
+                Some("session-a".to_string()),
+                Some("session-b".to_string()),
+                None,
+            ]
         );
     }
 
@@ -7512,6 +7629,76 @@ mod tests {
             body["prompt_cache_key"] = json!(key);
         }
         body
+    }
+
+    #[test]
+    fn commandcode_accepts_pi_and_other_session_headers() {
+        let body = chat_turn(&["one"], Some("body-cache-key"));
+        for name in [
+            "CommandCode-Session-Id",
+            "x-claude-code-session-id",
+            "session-id",
+            "session_id",
+            "x-session-affinity",
+            "x-deepseek-harness-session-id",
+            "agent-session-id",
+            "x-session-id",
+        ] {
+            let mut headers = HeaderMap::new();
+            // HeaderMap normalizes names; parse dynamic names so mixed case is accepted.
+            headers.insert(
+                name.parse::<axum::http::HeaderName>().expect("header name"),
+                "session-a".parse().expect("header value"),
+            );
+            assert_eq!(
+                super::commandcode_session(&headers, &body).as_deref(),
+                Some("session-a"),
+                "{name}"
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("commandcode-session-id", "canonical".parse().unwrap());
+        headers.insert("x-session-id", "other".parse().unwrap());
+        assert_eq!(
+            super::commandcode_session(&headers, &body).as_deref(),
+            Some("canonical")
+        );
+        headers.insert("commandcode-session-id", "".parse().unwrap());
+        assert_eq!(
+            super::commandcode_session(&headers, &body).as_deref(),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn commandcode_requires_an_explicit_valid_session() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            super::commandcode_session(&headers, &chat_turn(&["one"], None)),
+            None
+        );
+        for id in ["", " ", "line\nbreak", "é"] {
+            assert_eq!(
+                super::commandcode_session(&headers, &json!({"session_id": id})),
+                None
+            );
+        }
+        for field in ["session_id", "sessionId", "prompt_cache_key"] {
+            let body = json!({(field): "from-body"});
+            assert_eq!(
+                super::commandcode_session(&headers, &body).as_deref(),
+                Some("from-body")
+            );
+        }
+        let max = "a".repeat(256);
+        assert_eq!(
+            super::commandcode_session(&headers, &json!({"session_id": max})).as_deref(),
+            Some(max.as_str())
+        );
+        assert_eq!(
+            super::commandcode_session(&headers, &json!({"session_id": "a".repeat(257)})),
+            None
+        );
     }
 
     fn key_for(headers: &HeaderMap, body: &Value) -> String {
