@@ -971,7 +971,7 @@ fn the_checkpoint_inherits_the_retention_the_client_asked_for() {
 
 /// The session header is `OpenCode`'s, so only its own host is sent it: `opencode.ai` or a
 /// subdomain, in any case. A host that merely contains the name, and every other configured
-/// endpoint, gets the bare two headers.
+/// endpoint except Command Code, gets the bare two headers.
 #[test]
 fn only_an_opencode_host_is_sent_the_session() {
     let account = static_key_account();
@@ -987,7 +987,6 @@ fn only_an_opencode_host_is_sent_the_session() {
     assert_eq!(session("https://OpenCode.AI/zen/v1"), opencode);
     for elsewhere in [
         "https://openrouter.ai/api/v1",
-        "https://api.commandcode.ai/provider/v1",
         "http://10.10.1.25:8000/v1",
         "https://opencode.ai.example.com/v1",
         "https://notopencode.ai/v1",
@@ -997,6 +996,41 @@ fn only_an_opencode_host_is_sent_the_session() {
             generic_chat_headers(&account, elsewhere, "conversation-a"),
             generic_headers(&account),
             "{elsewhere}"
+        );
+    }
+}
+
+#[test]
+fn commandcode_session_is_forwarded_only_to_its_api_host() {
+    let account = static_key_account();
+    for url in [
+        "https://api.commandcode.ai/provider/v1",
+        "https://API.COMMANDCODE.AI/provider/v1",
+    ] {
+        let headers = generic_chat_headers(&account, url, "client-session-42");
+        assert_eq!(headers["CommandCode-Session-Id"], "client-session-42");
+        assert!(!headers.contains_key("x-opencode-session"));
+        assert_eq!(
+            headers["Authorization"],
+            generic_headers(&account)["Authorization"]
+        );
+    }
+    for url in [
+        "https://api.commandcode.ai.example.com/v1",
+        "https://commandcode.ai/v1",
+        "https://openrouter.ai/api/v1",
+        "not a url",
+    ] {
+        assert_eq!(
+            generic_chat_headers(&account, url, "client-session-42"),
+            generic_headers(&account),
+            "{url}"
+        );
+    }
+    for id in ["", " ", "bad\nheader", "é"] {
+        assert!(
+            !generic_chat_headers(&account, "https://api.commandcode.ai/provider/v1", id)
+                .contains_key("CommandCode-Session-Id")
         );
     }
 }
