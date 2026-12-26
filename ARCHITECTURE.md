@@ -28,10 +28,13 @@ in files.
   Provider and picks who serves next; **Rotation**, **Priority**, **Round-robin**'s
   turn, **Cooldown** and due **Refresh** live here, and every request outcome
   updates the Account's Usage counters, which it hands to the Credential store to
-  persist. A
-  Cooldown's length is what its failure's policy sets, or the Retry hint a 429
+  persist. A refresh holds only the credential's lock during the OAuth request.
+  The manager checks the credential again before saving the result. Each pool
+  serializes usage writes separately from selection: it takes a snapshot under
+  the pool lock and writes it on a blocking worker after releasing that lock.
+  A Cooldown's length is what its failure's policy sets, or the Retry hint a 429
   or 503 carried when that is longer, capped at a day. Every
-  outcome passes through one private seam (`AccountState::settle`), so the
+  outcome passes through one private seam (`PersistedUsage::settle`), so the
   attempt/outcome invariant holds by construction rather than by each
   recorder remembering it; counters read from disk are repaired at load,
   where nothing is in flight.
@@ -286,6 +289,10 @@ in files.
   Provider has to serve. The failure is still recorded — streak, counters,
   `lastError` — and the next request reaches the vendor, whose own error answers the
   client instead of a local `503` (ADR-0027). A Retry hint changes nothing here.
+- **A buffered Responses reply needs a terminal event.** An incomplete reply
+  retains the partial output. A failure or a stream cut before the terminal
+  event is an upstream error, not a completed generation. A Chat stream ending
+  without `[DONE]` must have a finish reason for every requested choice.
 - **A stream is limited by its silence, not its length.** `stream-messages-ms` is
   the longest a streamed upstream may send nothing, before its response starts
   and between chunks; a stream that keeps sending runs as long as it takes. Past
@@ -312,15 +319,17 @@ in files.
   a new one — an id already present with a different `base-url` is an
   error naming the URL it kept, so a mistyped flag cannot move a live
   Provider's traffic to another host. Changing an endpoint stays an edit.
-- **Usage counters survive a restart; Cooldown does not.** Requests, successes,
+- **Usage counters survive a restart.** Requests, successes,
   failures and tokens per Account — per model within an Account for the
   successes, and per local calendar day — are written to `usage.json` after
-  every outcome, Refusals included and reloaded at startup; a fresh process always retries every
-  Account. Daily buckets are trimmed to 90 days on write. Deleting the file
-  is the only reset. **Removing a credential removes a way to serve, never the
+  every outcome, Refusals included, and reloaded at startup. Cooldown resets on
+  restart unless the Codex profile enables `save-cooldown-status`. An upstream
+  404 never cools an account or model, even in that profile. Daily buckets are
+  trimmed to 90 days on write. Deleting the file is the only reset. **Removing a credential removes a way to serve, never the
   record.** The entry stays in `usage.json`, in the admin payload and in every
   view that counts or lists accounts, where it reads as an account that cannot
-  serve: no Cooldown, no failure, `available: false`. Rotation never hands it out,
+  serve: no Cooldown, no failure, `available: false`. Requests already in flight
+  still add their outcomes to that record. Rotation never hands it out,
   and re-adding the same key resumes its counters.
 - **Disabled is a file name, not a flag.** `accounts disable` renames the credential
   `<id>.json.disabled`; the loader reads both names, so the state survives a restart with no
@@ -330,7 +339,7 @@ in files.
   and the pool-of-one rule (ADR-0027) all read. `save_token` removes the twin, so a login
   enables.
 - **A counter counts outcomes, never attempts.** Every recorder settles
-  through one private seam (`AccountState::settle`), which increments
+  through one private seam (`PersistedUsage::settle`), which increments
   `requests` in the same call that increments `successes` or `failures`,
   cumulatively and in the day the outcome arrived. So
   `requests == successes + failures` holds by construction rather than by
@@ -368,7 +377,8 @@ in files.
   (ADR-0024, status-is-health).
 - **The all-time peak outlives its buckets.** Daily buckets are trimmed at 90 days, so the
   relay keeps its best day, every Pool summed, in `<auth-dir>/usage-peak.json`, raises it at
-  startup and whenever it builds the admin payload, and never lowers it.
+  startup and when building `/admin/accounts` or `/admin/usage`, and never lowers it.
+  The usage report checks every retained day before applying the requested window.
 - **Every rich panel speaks one grammar.** Header is `<subject>` or
   `<subject> ─ <qualifier>`, never a colon, and a qualifier must add a
   fact the rows do not carry. Fact rows are `<label>  <value>` with the

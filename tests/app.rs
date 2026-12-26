@@ -110,11 +110,16 @@ impl UpstreamClient for RetryUpstream {
         unreachable!("count_tokens not used in retry test")
     }
 
-    fn codex_responses(
-        &self,
-        _request: UpstreamRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<UpstreamJsonResponse>> + Send>> {
-        unreachable!("codex not used in retry test")
+    fn codex_responses(&self, request: UpstreamRequest) -> UpstreamFuture {
+        self.calls.lock().expect("calls lock").push(request);
+        Box::pin(async {
+            Ok(UpstreamJsonResponse {
+                quota: None,
+                retry_hint: None,
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                body: json!({"error": {"message": "overloaded"}}),
+            })
+        })
     }
 
     fn codex_responses_stream(
@@ -7704,37 +7709,55 @@ fn stored_peak(auth_dir: &std::path::Path) -> Value {
     .expect("parse")
 }
 
+async fn usage_peak(app: axum::Router) -> Value {
+    let (status, body) = json_response(
+        app,
+        axum::http::Request::get("/admin/usage?days=1")
+            .header("authorization", "Bearer sk-test")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    body["peak"].clone()
+}
+
+#[tokio::test]
+async fn admin_usage_raises_the_peak_without_an_accounts_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app = relay_with_days(tmp.path(), 1, 0);
+    let (status, _) = post_model(&app, "/v1/chat/completions", "groq/llama-3.3-70b").await;
+    assert_eq!(status, 200);
+    let peak = json!({"date": today_minus(0), "tokens": 2});
+    assert_eq!(usage_peak(app).await, peak);
+    assert_eq!(stored_peak(tmp.path()), peak);
+}
+
 #[tokio::test]
 async fn the_relay_records_its_best_day_at_startup_and_reports_it() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = relay_with_days(tmp.path(), 700, 300);
 
     // Written before any request: startup is one of the two moments it updates.
-    assert_eq!(
-        stored_peak(tmp.path()),
-        json!({"date": today_minus(3), "tokens": 1_000})
-    );
-    assert_eq!(
-        payload(app).await["peak"],
-        json!({"date": today_minus(3), "tokens": 1_000})
-    );
+    let peak = json!({"date": today_minus(3), "tokens": 1_000});
+    assert_eq!(stored_peak(tmp.path()), peak);
+    // A one-day report must recover the three-day-old peak even if its file is gone.
+    std::fs::remove_file(tmp.path().join("usage-peak.json")).expect("remove peak");
+    assert_eq!(usage_peak(app.clone()).await, peak);
+    assert_eq!(stored_peak(tmp.path()), peak);
+    assert_eq!(payload(app).await["peak"], peak);
 }
 
 #[tokio::test]
 async fn a_stored_peak_outlives_its_buckets_and_is_never_lowered() {
     let tmp = tempfile::tempdir().expect("tempdir");
     // A day older than the retained buckets, and higher than any of them.
-    std::fs::write(
-        tmp.path().join("usage-peak.json"),
-        json!({"date": "2025-01-01", "tokens": 5_000}).to_string(),
-    )
-    .expect("stored");
+    let peak = json!({"date": "2025-01-01", "tokens": 5_000});
+    std::fs::write(tmp.path().join("usage-peak.json"), peak.to_string()).expect("stored");
     let app = relay_with_days(tmp.path(), 700, 300);
 
-    assert_eq!(
-        payload(app).await["peak"],
-        json!({"date": "2025-01-01", "tokens": 5_000})
-    );
+    assert_eq!(usage_peak(app.clone()).await, peak);
+    assert_eq!(payload(app).await["peak"], peak);
     assert_eq!(stored_peak(tmp.path())["tokens"], 5_000, "lowered on disk");
 }
 
@@ -9913,6 +9936,7 @@ impl UpstreamClient for CutStreamUpstream {
 
 /// A chat-shaped chunk that starts a reply and never finishes it.
 const CHAT_HALF: &str = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n";
+const CHAT_FINISH: &str = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
 const CHAT_DONE: &str = "data: [DONE]\n\n";
 
 /// The three pools a Messages client can stream from through the chat
@@ -9989,7 +10013,11 @@ async fn a_cut_messages_stream_ends_in_an_error_not_a_finished_turn() {
         ("antigravity", gemini_half),
     ] {
         let (_tmp, app, model) = cut_stream_app(path, &[frame.as_str()]);
-        let body = messages_stream(app, model).await;
+        let body = messages_stream(app.clone(), model).await;
+        let pool = if path == "generic" { "groq" } else { path };
+        let account = recorded_usage(app, pool).await;
+        assert_eq!(account["totalRequests"], 1, "{path}");
+        assert_eq!(account["totalFailures"], 1, "{path}");
         assert!(body.contains("\"text\":\"half\""), "{path}: {body}");
         assert!(!body.contains("message_stop"), "{path}: {body}");
         assert!(!body.contains("end_turn"), "{path}: {body}");
@@ -10002,13 +10030,101 @@ async fn a_cut_messages_stream_ends_in_an_error_not_a_finished_turn() {
 /// with `message_stop` and the stop reason, not an error.
 #[tokio::test]
 async fn a_messages_stream_with_a_finish_reason_and_no_done_still_closes() {
-    const CHAT_FINISH: &str = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
-    for path in ["generic", "grok"] {
-        let (_tmp, app, model) = cut_stream_app(path, &[CHAT_HALF, CHAT_FINISH]);
-        let body = messages_stream(app, model).await;
+    let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\n";
+    for (path, pool) in [("generic", "groq"), ("grok", "grok")] {
+        let (_tmp, app, model) = cut_stream_app(path, &[CHAT_HALF, CHAT_FINISH, usage]);
+        let body = messages_stream(app.clone(), model).await;
         assert!(body.contains("event: message_stop"), "{path}: {body}");
         assert!(body.contains("end_turn"), "{path}: {body}");
         assert!(!body.contains("event: error"), "{path}: {body}");
+        let account = recorded_usage(app, pool).await;
+        assert_eq!(account["totalSuccesses"], 1, "{path}");
+        assert_eq!(account["totalFailures"], 0, "{path}");
+        assert_eq!(account["totalOutputTokens"], 7, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_finish_without_done_counts_for_chat_and_responses() {
+    for (path, pool, uri) in [
+        ("generic", "groq", "/v1/chat/completions"),
+        ("grok", "grok", "/v1/chat/completions"),
+        ("grok", "grok", "/v1/responses"),
+    ] {
+        let (_tmp, app, model) = cut_stream_app(path, &[CHAT_HALF, CHAT_FINISH]);
+        let request = if uri == "/v1/responses" {
+            json!({"model": model, "stream": true, "input": "x"})
+        } else {
+            json!({"model": model, "stream": true, "messages": [{"role": "user", "content": "x"}]})
+        };
+        let (status, _, body) = raw_response(app.clone(), post(uri, &request)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("half"), "{body}");
+        let account = recorded_usage(app, pool).await;
+        assert_eq!(account["totalSuccesses"], 1, "{path} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn grok_responses_waits_for_late_usage_or_error_before_completing() {
+    let error = "data: {\"error\":{\"message\":\"backend failed\"}}\n\n";
+    let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\n";
+    for (tail, failed) in [(error, true), (usage, false)] {
+        let (_tmp, app, model) = cut_stream_app("grok", &[CHAT_HALF, CHAT_FINISH, tail, CHAT_DONE]);
+        let req = json!({"model":model,"input":"x","stream":true});
+        let (_, _, body) = raw_response(app.clone(), post("/v1/responses", &req)).await;
+        assert_eq!(
+            body.matches("event: response.completed").count(),
+            usize::from(!failed),
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("event: error").count(),
+            usize::from(failed),
+            "{body}"
+        );
+        if !failed {
+            assert!(body.contains("\"output_tokens\":7"), "{body}");
+        }
+        let account = recorded_usage(app, "grok").await;
+        assert_eq!(account["totalFailures"], u64::from(failed));
+    }
+}
+
+#[tokio::test]
+async fn chat_eof_needs_a_finish_for_each_requested_choice() {
+    let second =
+        "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    for (last, success) in [
+        (CHAT_HALF, false),
+        (CHAT_FINISH, false),
+        (second, true),
+        (CHAT_DONE, true),
+    ] {
+        let (_tmp, app, model) = cut_stream_app("generic", &[CHAT_HALF, CHAT_FINISH, last]);
+        let req =
+            json!({"model":model,"n":2,"messages":[{"role":"user","content":"x"}],"stream":true});
+        let (status, _, body) = raw_response(app.clone(), post("/v1/chat/completions", &req)).await;
+        assert_eq!(status, 200, "{body}");
+        let account = recorded_usage(app, "groq").await;
+        assert_eq!(account["totalSuccesses"], u64::from(success), "{body}");
+        assert_eq!(account["totalFailures"], u64::from(!success), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_messages_stream_error_overrides_a_chat_finish() {
+    let error = "data: {\"error\":{\"message\":\"backend failed\"}}\n\n";
+    for (path, pool, frame) in [
+        ("generic", "groq", error),
+        ("grok", "grok", "event: error\ndata: backend failed\n\n"),
+    ] {
+        let (_tmp, app, model) = cut_stream_app(path, &[CHAT_HALF, CHAT_FINISH, frame, CHAT_DONE]);
+        let body = messages_stream(app.clone(), model).await;
+        assert!(body.contains("event: error"), "{path}: {body}");
+        assert!(!body.contains("message_stop"), "{path}: {body}");
+        let account = recorded_usage(app, pool).await;
+        assert_eq!(account["totalFailures"], 1, "{path}");
     }
 }
 
@@ -10694,6 +10810,40 @@ async fn codex_profile_only_changes_codex_routing() {
 }
 
 #[tokio::test]
+async fn codex_profile_refuses_a_404_once_without_cooling_the_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config(tmp.path().into());
+    cfg.codex_routing =
+        Some(serde_yaml::from_str("cooldown: {save-cooldown-status: true}").unwrap());
+    for email in ["one", "two"] {
+        save_provider_token(tmp.path(), ProviderId::codex(), email);
+    }
+    // Profiles from before the refusal policy could park a model for twelve hours.
+    let old_key = pengepul::utils::sha256_hex("one\0gpt-5.4");
+    let old = json!({ (old_key): {"kind":"unsupported", "until":4_102_444_800_f64, "level":1} });
+    std::fs::write(tmp.path().join("codex/routing.cds"), old.to_string()).unwrap();
+    let app = create_app_with_upstream(cfg, Arc::new(NotFoundUpstream));
+    for stream in [false, true] {
+        let body = json!({"model":"codex/gpt-5.4", "input":"hi", "stream":stream});
+        let (status, _, _) = raw_response(app.clone(), post("/v1/responses", &body)).await;
+        assert_eq!(status, 404);
+        let accounts = &payload(app.clone()).await["providers"]["codex"]["accounts"];
+        let failed: u64 = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                assert!(a["lastError"].is_null(), "{a}");
+                a["totalFailures"].as_u64().unwrap()
+            })
+            .sum();
+        assert_eq!(failed, if stream { 2 } else { 1 });
+    }
+    let disk = std::fs::read(tmp.path().join("codex/routing.cds")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&disk).unwrap(), json!({}));
+}
+
+#[tokio::test]
 async fn codex_profile_persists_only_the_failed_model_and_only_when_enabled() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = config(tmp.path().into());
@@ -10702,9 +10852,9 @@ async fn codex_profile_persists_only_the_failed_model_and_only_when_enabled() {
     cfg.codex_routing = Some(
         serde_yaml::from_str("cooldown: {save-cooldown-status: true, status-code: 529}").unwrap(),
     );
-    let app = create_app_with_upstream(cfg.clone(), Arc::new(NotFoundUpstream));
+    let app = create_app_with_upstream(cfg.clone(), Arc::new(RetryUpstream::default()));
     let uri = "/v1/chat/completions";
-    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 404);
+    assert_eq!(post_model(&app, uri, "codex/gpt-5.4").await.0, 503);
     let disk = std::fs::read_to_string(tmp.path().join("codex/routing.cds")).unwrap();
     assert!(!disk.contains("codex@example.org"));
     let healthy = Arc::new(FakeUpstream::default());

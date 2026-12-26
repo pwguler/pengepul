@@ -228,12 +228,12 @@ impl Connection {
             };
             super::record_model_failure(
                 state,
-                provider.clone(),
                 &account,
                 status,
                 None,
                 None,
-                &request.model,
+                Some(&request.model),
+                None,
             )
             .await;
             let retry = if request.routing.is_some() {
@@ -274,10 +274,10 @@ impl Connection {
             Some("response.completed" | "response.incomplete" | "response.done") => {
                 record_provider_success(
                     state,
-                    ProviderId::codex(),
                     &self.account,
                     usage_from_response(&event["response"]),
                     model,
+                    None,
                 )
                 .await;
             }
@@ -289,12 +289,12 @@ impl Connection {
                     .unwrap_or(StatusCode::BAD_REQUEST);
                 super::record_model_failure(
                     state,
-                    ProviderId::codex(),
                     &self.account,
                     status,
                     None,
                     None,
-                    model,
+                    Some(model),
+                    None,
                 )
                 .await;
             }
@@ -408,7 +408,6 @@ async fn serve(
         {
             record_provider_failure(
                 state,
-                ProviderId::codex(),
                 &connection.account,
                 StatusCode::BAD_GATEWAY,
                 None,

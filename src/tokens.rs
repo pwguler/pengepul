@@ -362,17 +362,26 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
 /// The on-disk usage counters for one account. Only the running totals
 /// persist; cooldown walls and failure streaks stay in-memory so a fresh
 /// process always gets a clean retry.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub(crate) struct PersistedUsage {
+    #[serde(rename = "total_requests")]
     pub(crate) requests: i64,
+    #[serde(rename = "total_successes")]
     pub(crate) successes: i64,
+    #[serde(rename = "total_failures")]
     pub(crate) failures: i64,
+    #[serde(rename = "total_input_tokens")]
     pub(crate) input_tokens: i64,
+    #[serde(rename = "total_output_tokens")]
     pub(crate) output_tokens: i64,
+    #[serde(rename = "total_cache_creation_input_tokens")]
     pub(crate) cache_creation_input_tokens: i64,
     /// The 1h-retention share of the line above.
+    #[serde(rename = "total_cache_creation_1h_input_tokens")]
     pub(crate) cache_creation_1h_input_tokens: i64,
+    #[serde(rename = "total_cache_read_input_tokens")]
     pub(crate) cache_read_input_tokens: i64,
+    #[serde(rename = "total_reasoning_output_tokens")]
     pub(crate) reasoning_output_tokens: i64,
     /// Per-model successes and their tokens, keyed by upstream model name.
     /// Absent in files written before usage-by-model: those load empty.
@@ -477,7 +486,7 @@ pub(crate) fn trim_days(
 
 /// What one model cost on one account. Successes only, by construction:
 /// attempts and failures are recorded before a model is known to be served.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct ModelUsage {
     pub(crate) successes: i64,
     pub(crate) input_tokens: i64,
@@ -493,7 +502,7 @@ pub(crate) struct ModelUsage {
 /// counters as the cumulative record so a later view — requests per day,
 /// failures per day — needs no backfill; the trend renders tokens
 /// (usage-trend AC-2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct DayUsage {
     pub(crate) requests: i64,
     pub(crate) successes: i64,
@@ -695,60 +704,8 @@ pub(crate) fn save_usage(
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         set_mode(dir, 0o700)?;
     }
-    let mut entries = serde_json::Map::new();
-    for (email, usage) in usage {
-        let mut models = serde_json::Map::new();
-        for (model, counters) in &usage.models {
-            models.insert(
-                model.clone(),
-                json!({
-                    "successes": counters.successes,
-                    "input_tokens": counters.input_tokens,
-                    "output_tokens": counters.output_tokens,
-                    "cache_creation_input_tokens": counters.cache_creation_input_tokens,
-                    "cache_creation_1h_input_tokens": counters.cache_creation_1h_input_tokens,
-                    "cache_read_input_tokens": counters.cache_read_input_tokens,
-                    "reasoning_output_tokens": counters.reasoning_output_tokens,
-                }),
-            );
-        }
-        let mut days = serde_json::Map::new();
-        for (date, day) in &usage.days {
-            days.insert(
-                date.clone(),
-                json!({
-                    "requests": day.requests,
-                    "successes": day.successes,
-                    "failures": day.failures,
-                    "input_tokens": day.input_tokens,
-                    "output_tokens": day.output_tokens,
-                    "cache_creation_input_tokens": day.cache_creation_input_tokens,
-                    "cache_creation_1h_input_tokens": day.cache_creation_1h_input_tokens,
-                    "cache_read_input_tokens": day.cache_read_input_tokens,
-                    "reasoning_output_tokens": day.reasoning_output_tokens,
-                }),
-            );
-        }
-        entries.insert(
-            email.clone(),
-            json!({
-                "total_requests": usage.requests,
-                "total_successes": usage.successes,
-                "total_failures": usage.failures,
-                "total_input_tokens": usage.input_tokens,
-                "total_output_tokens": usage.output_tokens,
-                "total_cache_creation_input_tokens": usage.cache_creation_input_tokens,
-                "total_cache_creation_1h_input_tokens": usage.cache_creation_1h_input_tokens,
-                "total_cache_read_input_tokens": usage.cache_read_input_tokens,
-                "total_reasoning_output_tokens": usage.reasoning_output_tokens,
-                "models": models,
-                "days": days,
-                "last_success_at": usage.last_success_at,
-            }),
-        );
-    }
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_string_pretty(&json!(entries))?)
+    fs::write(&temp, serde_json::to_vec(usage)?)
         .with_context(|| format!("failed to write {}", temp.display()))?;
     fs::rename(&temp, path)
         .with_context(|| format!("failed to move {} into place", temp.display()))?;
@@ -765,6 +722,57 @@ mod tests {
         load_usage, migrate_legacy_layout, save_token, save_usage,
     };
     use crate::types::UsageData;
+
+    #[test]
+    fn save_usage_writes_compact_json_with_the_existing_counter_keys() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = ProviderId::generic("commandcode");
+        let path = dir.path().join("commandcode/usage.json");
+        fs::create_dir(path.parent().unwrap()).expect("provider directory");
+        let original = json!({
+            "a@example.com": {
+                "total_requests": 13, "total_successes": 10, "total_failures": 3,
+                "total_input_tokens": 101, "total_output_tokens": 112,
+                "total_cache_creation_input_tokens": 113, "total_cache_creation_1h_input_tokens": 104,
+                "total_cache_read_input_tokens": 105, "total_reasoning_output_tokens": 106,
+                "last_success_at": "2026-09-06T12:00:00Z",
+                "models": {"vendor/model": {
+                    "successes": 7, "input_tokens": 71, "output_tokens": 82,
+                    "cache_creation_input_tokens": 83, "cache_creation_1h_input_tokens": 74,
+                    "cache_read_input_tokens": 75, "reasoning_output_tokens": 76
+                }},
+                "days": {"2026-09-06": {
+                    "requests": 6, "successes": 5, "failures": 1,
+                    "input_tokens": 51, "output_tokens": 62,
+                    "cache_creation_input_tokens": 63, "cache_creation_1h_input_tokens": 54,
+                    "cache_read_input_tokens": 55, "reasoning_output_tokens": 56
+                }}
+            },
+            "legacy@example.com": {"total_requests": " 2 ", "total_successes": 2.0}
+        });
+        fs::write(&path, original.to_string()).expect("seed usage");
+        let usage = load_usage(dir.path(), &provider);
+        save_usage(dir.path(), &provider, &usage).expect("save usage");
+
+        let bytes = fs::read(&path).expect("read usage");
+        let saved: Value = serde_json::from_slice(&bytes).expect("parse usage");
+        assert_eq!(saved["a@example.com"], original["a@example.com"]);
+        let legacy = &saved["legacy@example.com"];
+        assert_eq!(legacy["total_requests"], 2);
+        assert_eq!(legacy["total_successes"], 2);
+        assert_eq!(legacy["days"], json!({}));
+        assert_eq!(legacy["models"], json!({}));
+        assert_eq!(legacy.get("last_success_at"), Some(&Value::Null));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(bytes.len(), saved.to_string().len(), "write compact JSON");
+    }
 
     #[test]
     fn usage_round_trips_the_long_cache_write_at_every_level() {

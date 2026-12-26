@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,9 +12,8 @@ use serde_json::{Value, json};
 use crate::config::{DEFAULT_PRIORITY, RotationMode};
 use crate::quota::{QuotaSnapshot, WINDOW_WEEK, epoch_seconds, load_quota, rolled, save_quota};
 use crate::tokens::{
-    DayUsage, ModelUsage, PersistedUsage, RETENTION_DAYS, load_all_tokens, load_disabled_tokens,
-    load_usage, save_token, save_usage, set_credential_disabled, trim_days, usage_file_unreadable,
-    usage_path,
+    DayUsage, PersistedUsage, RETENTION_DAYS, load_all_tokens, load_disabled_tokens, load_usage,
+    save_token, save_usage, set_credential_disabled, trim_days, usage_file_unreadable, usage_path,
 };
 use crate::types::{
     AvailableAccount, ProviderId, ProviderKind, RefreshTokenExhaustedError, TokenData, UsageData,
@@ -23,6 +23,12 @@ use crate::utils::{local_today, now_iso, sha256_hex};
 pub type RefreshFuture = Pin<Box<dyn Future<Output = Result<TokenData>> + Send>>;
 
 pub type RefreshFn = Box<dyn Fn(String) -> RefreshFuture + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshSource {
+    Request,
+    Background,
+}
 
 /// Every failure kind cools down the same way at the base: 1s, 2s, 4s, 8s, … per
 /// consecutive failure, capped at 5 minutes and reset on the next success. Short first
@@ -181,12 +187,12 @@ impl Default for RefreshPolicy {
 #[derive(Debug, Clone)]
 struct AccountState {
     token: TokenData,
+    refresh_gate: Arc<tokio::sync::Mutex<()>>,
     cooldown_until: f64,
     failure_count: i64,
     last_failure_kind: Option<String>,
     last_error: Option<String>,
     last_failure_at: Option<String>,
-    last_success_at: Option<String>,
     last_refresh_at: Option<String>,
     /// Held out of the Pool by the operator; the credential is on disk as
     /// `<id>.json.disabled`. A Disabled account is in `accounts`, so an
@@ -194,24 +200,7 @@ struct AccountState {
     disabled: bool,
     /// The refresh token was rejected: nothing but a login restores it.
     reauth: bool,
-    total_requests: i64,
-    total_successes: i64,
-    total_failures: i64,
-    total_input_tokens: i64,
-    total_output_tokens: i64,
-    total_cache_creation_input_tokens: i64,
-    /// The 1h-retention share of the line above (ADR-0018).
-    total_cache_creation_1h_input_tokens: i64,
-    total_cache_read_input_tokens: i64,
-    total_reasoning_output_tokens: i64,
-    /// Per-model successes and their tokens, keyed by upstream model name.
-    /// Sorted by construction (`BTreeMap`) so the payload order is stable.
-    /// Attempts and failures are not attributed: a model is only known once
-    /// the upstream served it.
-    models: BTreeMap<String, ModelUsage>,
-    /// Per-local-day traffic, keyed `YYYY-MM-DD`. Sorted by construction,
-    /// which is also chronological for that format (usage-trend AC-1).
-    days: BTreeMap<String, DayUsage>,
+    usage: PersistedUsage,
 }
 
 impl AccountState {
@@ -222,7 +211,7 @@ impl AccountState {
     /// still — see ADR-0020 for why the ceiling, and not the base, is what moves.
     fn failure_cooldown(&self, kind: &str) -> (f64, f64) {
         let billing = kind == "billing";
-        if self.total_successes == 0 {
+        if self.usage.successes == 0 {
             let base = if billing {
                 BILLING_COOLDOWN_SECONDS
             } else {
@@ -240,29 +229,21 @@ impl AccountState {
         let last_refresh_at = token.last_refresh_at.clone();
         Self {
             token,
+            refresh_gate: Arc::default(),
             cooldown_until: 0.0,
             failure_count: 0,
             last_failure_kind: None,
             last_error: None,
             last_failure_at: None,
-            last_success_at: None,
             last_refresh_at,
             disabled: false,
             reauth: false,
-            total_requests: 0,
-            total_successes: 0,
-            total_failures: 0,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            total_cache_creation_input_tokens: 0,
-            total_cache_creation_1h_input_tokens: 0,
-            total_cache_read_input_tokens: 0,
-            total_reasoning_output_tokens: 0,
-            models: BTreeMap::new(),
-            days: BTreeMap::new(),
+            usage: PersistedUsage::default(),
         }
     }
+}
 
+impl PersistedUsage {
     /// Count one request and its outcome, cumulatively and in the day the
     /// outcome arrived, keeping `requests == successes + failures` true by
     /// construction.
@@ -284,24 +265,17 @@ impl AccountState {
     ///   to a crash is never counted at all. The relay counts what it
     ///   observed: a number it cannot justify is worse than one it does
     ///   not have.
-    ///
     fn settle(&mut self, success: bool) -> String {
-        // A counter counts outcomes, never attempts (ADR-0015). The same
-        // call writes both sides, in the day the outcome arrived, so
-        // `requests == successes + failures` holds cumulatively and per
-        // day by construction: no interleaving, no concurrent outcome and
-        // no future call site can put them out of step. A request still in
-        // flight is counted nowhere.
         let today = local_today();
-        self.total_requests += 1;
+        self.requests += 1;
         let day = self.day(&today);
         day.requests += 1;
         if success {
             day.successes += 1;
-            self.total_successes += 1;
+            self.successes += 1;
         } else {
             day.failures += 1;
-            self.total_failures += 1;
+            self.failures += 1;
         }
         today
     }
@@ -320,25 +294,6 @@ impl AccountState {
             self.days = trim_days(&self.days, &cutoff);
         }
         self.days.entry(date.to_string()).or_default()
-    }
-}
-
-impl From<&AccountState> for PersistedUsage {
-    fn from(state: &AccountState) -> Self {
-        Self {
-            requests: state.total_requests,
-            successes: state.total_successes,
-            failures: state.total_failures,
-            input_tokens: state.total_input_tokens,
-            output_tokens: state.total_output_tokens,
-            cache_creation_input_tokens: state.total_cache_creation_input_tokens,
-            cache_creation_1h_input_tokens: state.total_cache_creation_1h_input_tokens,
-            cache_read_input_tokens: state.total_cache_read_input_tokens,
-            reasoning_output_tokens: state.total_reasoning_output_tokens,
-            models: state.models.clone(),
-            days: state.days.clone(),
-            last_success_at: state.last_success_at.clone(),
-        }
     }
 }
 
@@ -432,6 +387,7 @@ fn usage_json(email: &str, usage: &PersistedUsage, cutoff: &str) -> serde_json::
 pub mod routing;
 
 pub struct AccountManager {
+    usage_writer: Arc<tokio::sync::Mutex<()>>,
     codex_router: Option<routing::Router>,
     auth_dir: PathBuf,
     provider: ProviderId,
@@ -452,10 +408,8 @@ pub struct AccountManager {
     /// rather than an index, so an Account joining or leaving the order cannot shift it, and
     /// never persisted, so a restart starts the turn at the first Account key.
     last_placed: Option<String>,
-    /// Usage counters read from disk at `load()` and merged into fresh
-    /// account states. Never updated afterwards: writes rebuild the accounts that
-    /// loaded from memory and carry the rest of the file through unchanged
-    /// (usage-after-removal).
+    /// Usage without a credential. Reload moves counters here on removal so
+    /// in-flight requests still settle, and moves them back on re-add.
     persisted_usage: BTreeMap<String, PersistedUsage>,
     /// Conversation key -> the account that served it last.
     affinity: BTreeMap<String, String>,
@@ -487,6 +441,7 @@ impl AccountManager {
             rotation,
             last_placed: None,
             codex_router: None,
+            usage_writer: Arc::default(),
             persisted_usage: BTreeMap::new(),
             affinity: BTreeMap::new(),
             quota: BTreeMap::new(),
@@ -549,7 +504,7 @@ impl AccountManager {
                 self.upsert_disabled_token(token);
             }
         }
-        // `total_successes` is a policy input, not only a counter: it decides whether an
+        // The success count is a policy input, not only a counter: it decides whether an
         // account earns the never-succeeded cooldown ceiling (ADR-0020). So a usage file
         // that exists and yielded nothing is not merely missing observability — writing the
         // repair back would overwrite recoverable history with zeros and reclassify every
@@ -600,8 +555,7 @@ impl AccountManager {
         for email in gone {
             self.leave_rotation(&email);
             if let Some(state) = self.accounts.remove(&email) {
-                self.persisted_usage
-                    .insert(email, PersistedUsage::from(&state));
+                self.persisted_usage.insert(email, state.usage);
             }
         }
         for token in disabled {
@@ -638,6 +592,8 @@ impl AccountManager {
                 continue;
             }
             updated.push(token.email.clone());
+            existing.last_refresh_at.clone_from(&token.last_refresh_at);
+            existing.refresh_gate = Arc::default();
             existing.token = token;
             existing.cooldown_until = 0.0;
             existing.failure_count = 0;
@@ -757,6 +713,80 @@ impl AccountManager {
         }
     }
 
+    /// Only callers for the same credential wait for its OAuth exchange. A reload
+    /// can replace the credential while that exchange is in flight.
+    pub(crate) async fn refreshed_account(
+        pool: &tokio::sync::Mutex<Self>,
+        email: &str,
+        source: RefreshSource,
+    ) -> Result<Option<AvailableAccount>> {
+        loop {
+            let manager = pool.lock().await;
+            let Some(state) = manager.accounts.get(email).filter(|s| !s.disabled) else {
+                return Ok(None);
+            };
+            if !manager.should_refresh(state) {
+                return Ok(Some(manager.available_account(state)));
+            }
+            let gate = state.refresh_gate.clone();
+            drop(manager);
+
+            // Keep the FIFO permit through the exchange, including after a cancelled leader.
+            let _exchange = gate.lock().await;
+            let manager = pool.lock().await;
+            let Some(state) = manager
+                .accounts
+                .get(email)
+                .filter(|s| !s.disabled && Arc::ptr_eq(&gate, &s.refresh_gate))
+            else {
+                continue;
+            };
+            if !can_serve(state, unix_now()) && (state.reauth || source == RefreshSource::Request) {
+                return Ok(None);
+            }
+            if !manager.should_refresh(state) {
+                return Ok(Some(manager.available_account(state)));
+            }
+            let old = state.token.clone();
+            let request = (manager.refresh)(old.refresh_token.clone());
+            drop(manager);
+            let result = request.await;
+            let current = |pool: &Self| {
+                pool.accounts.get(email).is_some_and(|s| {
+                    !s.disabled && Arc::ptr_eq(&gate, &s.refresh_gate) && s.token == old
+                })
+            };
+            let mut manager = pool.lock().await;
+            if !current(&manager) {
+                continue;
+            }
+            let result = result.and_then(|token| manager.store_refresh(email, old.clone(), token));
+            let Err(error) = result else {
+                return Ok(manager.account(email));
+            };
+            drop(manager);
+
+            let exhausted = error.downcast_ref::<RefreshTokenExhaustedError>();
+            if exhausted.is_some() || source == RefreshSource::Request {
+                Self::record_outcome(pool, |manager| {
+                    if !current(manager) {
+                        manager.apply_refusal(email);
+                    } else if let Some(exhausted) = exhausted {
+                        manager.apply_refresh_exhausted(email, &exhausted.reason);
+                    } else {
+                        manager.apply_failure(email, "auth", Some(&format!("{error:#}")), None);
+                    }
+                })
+                .await;
+            }
+            return if exhausted.is_some() {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+    }
+
     /// Refresh an account when its configured refresh policy says it is due.
     ///
     /// # Errors
@@ -799,6 +829,16 @@ impl AccountManager {
                 return Err(error);
             }
         };
+        self.store_refresh(email, old_token, refreshed)?;
+        Ok(true)
+    }
+
+    fn store_refresh(
+        &mut self,
+        email: &str,
+        old_token: TokenData,
+        refreshed: TokenData,
+    ) -> Result<()> {
         let refresh_at = now_iso();
         let new_token = TokenData {
             access_token: refreshed.access_token,
@@ -831,39 +871,52 @@ impl AccountManager {
             state.reauth = false;
             state.last_refresh_at = Some(refresh_at);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn usage_mut(&mut self, email: &str) -> Option<&mut PersistedUsage> {
+        self.accounts
+            .get_mut(email)
+            .map(|state| &mut state.usage)
+            .or_else(|| self.persisted_usage.get_mut(email))
     }
 
     pub fn record_success(&mut self, email: &str, usage: Option<&UsageData>, model: &str) {
-        self.clear_model_failure(email, model);
-        let Some(state) = self.accounts.get_mut(email) else {
+        self.apply_success(email, usage, model);
+        self.persist_usage();
+    }
+
+    pub(crate) fn apply_success(&mut self, email: &str, usage: Option<&UsageData>, model: &str) {
+        let Some(totals) = self.usage_mut(email) else {
             return;
         };
-        state.cooldown_until = 0.0;
-        state.failure_count = 0;
-        state.last_failure_kind = None;
-        state.last_error = None;
-        state.last_failure_at = None;
-        state.reauth = false;
-        state.last_success_at = Some(now_iso());
-        let day = state.settle(true);
+        totals.last_success_at = Some(now_iso());
+        let day = totals.settle(true);
         // Keyed by the upstream model name: what the provider billed, not
         // what the client happened to ask for. A success with no usage
         // block (count-tokens, or a 2xx whose usage will not parse) still
         // belongs to its model, so the counter opens either way.
-        let counters = state.models.entry(model.to_string()).or_default();
+        let counters = totals.models.entry(model.to_string()).or_default();
         counters.successes += 1;
         if let Some(usage) = usage {
             counters.add_tokens(usage);
-            state.total_input_tokens += usage.input_tokens;
-            state.total_output_tokens += usage.output_tokens;
-            state.total_cache_creation_input_tokens += usage.cache_creation_input_tokens;
-            state.total_cache_creation_1h_input_tokens += usage.cache_creation_1h_input_tokens;
-            state.total_cache_read_input_tokens += usage.cache_read_input_tokens;
-            state.total_reasoning_output_tokens += usage.reasoning_output_tokens;
-            state.day(&day).add_tokens(usage);
+            totals.input_tokens += usage.input_tokens;
+            totals.output_tokens += usage.output_tokens;
+            totals.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+            totals.cache_creation_1h_input_tokens += usage.cache_creation_1h_input_tokens;
+            totals.cache_read_input_tokens += usage.cache_read_input_tokens;
+            totals.reasoning_output_tokens += usage.reasoning_output_tokens;
+            totals.day(&day).add_tokens(usage);
         }
-        self.persist_usage();
+        if let Some(state) = self.accounts.get_mut(email) {
+            state.cooldown_until = 0.0;
+            state.failure_count = 0;
+            state.last_failure_kind = None;
+            state.last_error = None;
+            state.last_failure_at = None;
+            state.reauth = false;
+            self.clear_model_failure(email, model);
+        }
     }
 
     /// An attempt the relay refused before reaching upstream — a dialect
@@ -871,19 +924,25 @@ impl AccountManager {
     /// panels reconcile, but it is not the Account's fault: no cooldown,
     /// no failure streak, nothing that would take it out of Rotation.
     pub fn record_refusal(&mut self, email: &str) {
-        if let Some(state) = self.accounts.get_mut(email) {
-            let _ = state.settle(false);
-        }
-        // Like every other outcome: the attempt was already persisted, so
-        // a refusal held only in memory would resurface as a permanent
-        // gap after a restart.
+        self.apply_refusal(email);
         self.persist_usage();
+    }
+
+    pub(crate) fn apply_refusal(&mut self, email: &str) {
+        if let Some(usage) = self.usage_mut(email) {
+            usage.settle(false);
+        }
     }
 
     /// Apply the billing cooldown and its failure streak to an account
     /// whose request already reached an outcome. Counts no new outcome:
     /// `requests` must keep equalling `successes + failures`.
     pub fn record_billing_cooldown(&mut self, email: &str, detail: &str) {
+        self.apply_billing_cooldown(email, detail);
+        self.persist_usage();
+    }
+
+    pub(crate) fn apply_billing_cooldown(&mut self, email: &str, detail: &str) {
         let override_seconds = self
             .codex_router
             .as_ref()
@@ -900,7 +959,6 @@ impl AccountManager {
         if !has_sibling {
             state.last_failure_kind = Some("billing".to_string());
             state.last_error = Some(format!("billing: {detail}"));
-            self.persist_usage();
             return;
         }
         // An account with successes behind it gets the flat billing cooldown it
@@ -921,7 +979,6 @@ impl AccountManager {
             state.last_failure_kind = Some("billing".to_string());
             state.last_error = Some(format!("billing: {detail}"));
         }
-        self.persist_usage();
     }
 
     /// Count a failed request and cool the account for its backoff, or for `retry_hint` when
@@ -934,6 +991,18 @@ impl AccountManager {
         detail: Option<&str>,
         retry_hint: Option<Duration>,
     ) {
+        self.apply_failure(email, kind, detail, retry_hint);
+        self.persist_usage();
+    }
+
+    pub(crate) fn apply_failure(
+        &mut self,
+        email: &str,
+        kind: &str,
+        detail: Option<&str>,
+        retry_hint: Option<Duration>,
+    ) {
+        self.apply_refusal(email);
         let override_seconds = self
             .codex_router
             .as_ref()
@@ -944,7 +1013,6 @@ impl AccountManager {
             return;
         };
         state.failure_count += 1;
-        let _ = state.settle(false);
         state.last_failure_at = Some(now_iso());
         // A lone account records the failure — streak, counters, `lastError`, the
         // fields the panels read — and keeps serving, so the client sees the
@@ -955,7 +1023,6 @@ impl AccountManager {
             state.last_failure_kind = Some(kind.to_string());
             state.last_error =
                 Some(detail.map_or_else(|| kind.to_string(), |detail| format!("{kind}: {detail}")));
-            self.persist_usage();
             return;
         }
         let (base, maximum) = state.failure_cooldown(kind);
@@ -984,16 +1051,20 @@ impl AccountManager {
                 );
             }
         }
-        self.persist_usage();
     }
 
     pub fn record_refresh_exhausted(&mut self, email: &str, reason: &str) {
+        self.apply_refresh_exhausted(email, reason);
+        self.persist_usage();
+    }
+
+    fn apply_refresh_exhausted(&mut self, email: &str, reason: &str) {
         let has_sibling = self.has_sibling();
         let Some(state) = self.accounts.get_mut(email) else {
             return;
         };
         state.failure_count += 1;
-        let _ = state.settle(false);
+        state.usage.settle(false);
         state.last_failure_kind = Some("auth".to_string());
         state.last_failure_at = Some(now_iso());
         state.reauth = true;
@@ -1009,7 +1080,6 @@ impl AccountManager {
         if has_sibling {
             state.cooldown_until = unix_now() + REAUTH_COOLDOWN_SECONDS;
         }
-        self.persist_usage();
     }
 
     /// Book one account's quota snapshot. A snapshot observed earlier than the
@@ -1119,8 +1189,7 @@ impl AccountManager {
             .iter()
             .map(|(email, state)| {
                 let cooldown_remaining = (state.cooldown_until - now).max(0.0);
-                let mut fields =
-                    usage_json(&state.token.email, &PersistedUsage::from(state), cutoff);
+                let mut fields = usage_json(&state.token.email, &state.usage, cutoff);
                 fields.insert(
                     "available".to_string(),
                     json!(cooldown_remaining == 0.0 && !state.disabled),
@@ -1142,7 +1211,10 @@ impl AccountManager {
                 fields.insert("lastFailureAt".to_string(), json!(state.last_failure_at));
                 fields.insert("lastRefreshAt".to_string(), json!(state.last_refresh_at));
                 fields.insert("expiresAt".to_string(), json!(state.token.expires_at));
-                fields.insert("refreshing".to_string(), json!(false));
+                fields.insert(
+                    "refreshing".to_string(),
+                    json!(state.refresh_gate.try_lock().is_err()),
+                );
                 fields.insert("planType".to_string(), json!(state.token.plan_type));
                 let (priority, source) = self.priority_fields(email);
                 fields.insert("priority".to_string(), json!(priority));
@@ -1161,9 +1233,7 @@ impl AccountManager {
                 continue;
             }
             let mut fields = usage_json(email, usage, cutoff);
-            // An account that cannot serve: no Cooldown to name (there is nothing
-            // to wait out) and no failure to report (nothing has been attempted since
-            // its credential went away).
+            // In-flight outcomes still count, but there is no credential to cool down.
             fields.insert("available".to_string(), json!(false));
             fields.insert("disabled".to_string(), json!(false));
             fields.insert("cooldownUntil".to_string(), json!(0.0));
@@ -1425,38 +1495,61 @@ impl AccountManager {
         }
     }
 
-    /// Snapshot every account's counters to `usage.json`. Write failures
-    /// are swallowed: losing an increment of observability must never
-    /// fail the request that produced it.
-    fn persist_usage(&self) {
-        self.save_cooldowns();
-        // One cutoff for the whole write, so every record's window ends on the
-        // same day (usage-trend AC-4).
-        let cutoff = retention_cutoff();
-        // Records whose credential is gone are carried through, not dropped: the
-        // file is the record of what the relay carried, not only a snapshot of what
-        // it can serve, and `status` and `usage` count the difference
-        // (usage-after-removal).
-        let mut usage: BTreeMap<String, PersistedUsage> = self
-            .persisted_usage
-            .iter()
-            .filter(|(email, _)| !self.accounts.contains_key(*email))
-            .map(|(email, persisted)| {
-                let mut persisted = persisted.clone();
-                persisted.days = trim_days(&persisted.days, &cutoff);
-                (email.clone(), persisted)
-            })
-            .collect();
-        // A loaded account overwrites its own record: its in-memory counters are the
-        // running ones.
-        for (email, state) in &self.accounts {
-            let mut persisted = PersistedUsage::from(state);
-            persisted.days = trim_days(&persisted.days, &cutoff);
-            usage.insert(email.clone(), persisted);
+    /// Reserve write order before taking a snapshot. The blocking task owns the
+    /// reservation, so a cancelled request cannot let a later write overtake it.
+    pub(crate) async fn record_outcome(
+        pool: &tokio::sync::Mutex<Self>,
+        update: impl FnOnce(&mut Self),
+    ) {
+        let mut manager = pool.lock().await;
+        let writer = manager.usage_writer.clone();
+        let permit = if let Ok(permit) = writer.clone().try_lock_owned() {
+            permit
+        } else {
+            drop(manager);
+            let permit = writer.lock_owned().await;
+            manager = pool.lock().await;
+            permit
+        };
+        update(&mut manager);
+        let save = manager.usage_write();
+        drop(manager);
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            save();
+        })
+        .await
+        {
+            tracing::warn!(%error, "usage writer failed");
         }
-        // Write failures are swallowed: losing an increment of
-        // observability must never fail the request that produced it.
-        let _ = save_usage(&self.auth_dir, &self.provider, &usage);
+    }
+
+    fn persist_usage(&self) {
+        self.usage_write()();
+    }
+
+    fn usage_write(&self) -> impl FnOnce() + use<> {
+        let auth_dir = self.auth_dir.clone();
+        let provider = self.provider.clone();
+        let cooldowns = self.cooldown_snapshot();
+        let cutoff = retention_cutoff();
+        let mut usage = self.persisted_usage.clone();
+        usage.extend(
+            self.accounts
+                .iter()
+                .map(|(email, state)| (email.clone(), state.usage.clone())),
+        );
+        move || {
+            if let Some(data) = cooldowns {
+                routing::save_cooldowns(&auth_dir, &data);
+            }
+            for counters in usage.values_mut() {
+                counters.days.retain(|date, _| date >= &cutoff);
+            }
+            if let Err(error) = save_usage(&auth_dir, &provider, &usage) {
+                tracing::warn!(%provider, %error, "saving usage failed");
+            }
+        }
     }
 
     /// Load a Disabled account: listed and counted like any other, never in
@@ -1479,20 +1572,9 @@ impl AccountManager {
                 .token = token;
         } else {
             let mut state = AccountState::new(token);
-            if let Some(usage) = self.persisted_usage.get(&email) {
-                state.total_requests = usage.requests;
-                state.total_successes = usage.successes;
-                state.total_failures = usage.failures;
-                state.total_input_tokens = usage.input_tokens;
-                state.total_output_tokens = usage.output_tokens;
-                state.total_cache_creation_input_tokens = usage.cache_creation_input_tokens;
-                state.total_cache_creation_1h_input_tokens = usage.cache_creation_1h_input_tokens;
-                state.total_cache_read_input_tokens = usage.cache_read_input_tokens;
-                state.total_reasoning_output_tokens = usage.reasoning_output_tokens;
-                state.models = usage.models.clone();
-                state.days = usage.days.clone();
-                state.last_success_at.clone_from(&usage.last_success_at);
-                reconcile_loaded_counters(&mut state);
+            if let Some(mut usage) = self.persisted_usage.remove(&email) {
+                reconcile_loaded_counters(&mut usage);
+                state.usage = usage;
             }
             self.order.push(email.clone());
             self.accounts.insert(email, state);
@@ -1537,18 +1619,18 @@ fn can_serve(state: &AccountState, now: f64) -> bool {
 /// implies the attempt that produced it. Successes are never rewritten
 /// and no recorded outcome is discarded (ARCHITECTURE, "Every attempt
 /// reaches its outcome").
-fn reconcile_loaded_counters(state: &mut AccountState) {
-    let outcomes = state.total_successes + state.total_failures;
-    if state.total_requests > outcomes {
+fn reconcile_loaded_counters(usage: &mut PersistedUsage) {
+    let outcomes = usage.successes + usage.failures;
+    if usage.requests > outcomes {
         // Attempts with no outcome: they did not succeed, so they failed.
-        state.total_failures += state.total_requests - outcomes;
-    } else if outcomes > state.total_requests {
+        usage.failures += usage.requests - outcomes;
+    } else if outcomes > usage.requests {
         // Outcomes with no attempt, written before the seam existed. An
         // outcome implies an attempt, so the attempts rise to meet them —
         // never the reverse, which would discard a recorded outcome.
-        state.total_requests = outcomes;
+        usage.requests = outcomes;
     }
-    for day in state.days.values_mut() {
+    for day in usage.days.values_mut() {
         let outcomes = day.successes + day.failures;
         if day.requests > outcomes {
             day.failures += day.requests - outcomes;
@@ -1569,25 +1651,9 @@ fn retention_cutoff() -> String {
 
 #[cfg(test)]
 mod settle_tests {
-    use super::{AccountState, DayUsage};
-    use crate::types::{ProviderId, TokenData};
+    use super::{DayUsage, PersistedUsage};
 
-    fn state() -> AccountState {
-        AccountState::new(TokenData {
-            access_token: "a".to_string(),
-            refresh_token: String::new(),
-            email: "k@example.com".to_string(),
-            expires_at: "2030-01-01T00:00:00Z".to_string(),
-            account_uuid: "acct".to_string(),
-            provider: ProviderId::generic("commandcode"),
-            id_token: None,
-            last_refresh_at: None,
-            plan_type: None,
-            project_id: None,
-        })
-    }
-
-    fn bucket(state: &AccountState, date: &str) -> DayUsage {
+    fn bucket(state: &PersistedUsage, date: &str) -> DayUsage {
         state.days.get(date).cloned().unwrap_or_default()
     }
 
@@ -1596,17 +1662,17 @@ mod settle_tests {
     /// outcome is the same call that counts the request (ADR-0015).
     #[test]
     fn a_dispatched_request_counts_nothing_until_it_settles() {
-        let mut state = state();
+        let mut state = PersistedUsage::default();
 
         // Dispatch is not a recorded event: nothing to call, and nothing
         // counted. The relay counts what it observed (ADR-0015).
-        assert_eq!(state.total_requests, 0);
+        assert_eq!(state.requests, 0);
         assert!(state.days.is_empty(), "a bucket exists before any outcome");
 
         state.settle(true);
 
-        assert_eq!(state.total_requests, 1);
-        assert_eq!(state.total_successes, 1);
+        assert_eq!(state.requests, 1);
+        assert_eq!(state.successes, 1);
         let today = bucket(&state, &crate::utils::local_today());
         assert_eq!(today.requests, 1, "the outcome did not count its request");
         assert_eq!(today.successes, 1);
@@ -1628,7 +1694,7 @@ mod settle_tests {
     fn an_outcome_books_to_the_day_it_arrived() {
         let yesterday = day_offset(-1);
         let today = crate::utils::local_today();
-        let mut state = state();
+        let mut state = PersistedUsage::default();
         // Yesterday saw traffic of its own.
         state.day(&yesterday).requests += 1;
         state.day(&yesterday).successes += 1;
@@ -1649,14 +1715,14 @@ mod settle_tests {
     /// AC-5: every bucket balances, whatever the order of outcomes.
     #[test]
     fn outcomes_each_count_their_own_request() {
-        let mut state = state();
+        let mut state = PersistedUsage::default();
         state.settle(true);
         state.settle(false);
         state.settle(true);
 
-        assert_eq!(state.total_requests, 3);
-        assert_eq!(state.total_successes, 2);
-        assert_eq!(state.total_failures, 1);
+        assert_eq!(state.requests, 3);
+        assert_eq!(state.successes, 2);
+        assert_eq!(state.failures, 1);
         let today = bucket(&state, &crate::utils::local_today());
         assert_eq!(today.requests, 3);
         assert_eq!(today.requests, today.successes + today.failures);

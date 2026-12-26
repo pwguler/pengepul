@@ -160,7 +160,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn retry(&mut self, status: u16) -> bool {
         self.status = status;
-        matches!(status, 401..=404 | 408 | 429 | 500 | 502..=599)
+        matches!(status, 401..=403 | 408 | 429 | 500 | 502..=599)
     }
 }
 struct Candidate<'a> {
@@ -406,7 +406,6 @@ impl Router {
                 },
             ),
             "auth" | "forbidden" | "billing" => Some(1800.),
-            "unsupported" => Some(43200.),
             _ => None,
         }
     }
@@ -462,6 +461,16 @@ impl Router {
         }
     }
 }
+pub(super) fn save_cooldowns(auth_dir: &std::path::Path, data: &[u8]) {
+    let dir = auth_dir.join("codex");
+    let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(error) =
+        std::fs::write(&temp, data).and_then(|()| std::fs::rename(&temp, dir.join("routing.cds")))
+    {
+        tracing::warn!(%error, "saving Codex cooldowns failed");
+    }
+}
+
 impl AccountManager {
     pub(crate) fn configure_codex(&mut self, config: CodexRouting) {
         let mut router = Router::new(config);
@@ -470,7 +479,8 @@ impl AccountManager {
             && let Ok(mut saved) = serde_json::from_slice::<BTreeMap<String, Cooling>>(&bytes)
         {
             let now = unix_now();
-            saved.retain(|_, c| c.until > now);
+            // Older profiles persisted upstream 404s as model cooldowns.
+            saved.retain(|_, c| c.until > now && c.kind != "unsupported");
             for (email, state) in &mut self.accounts {
                 if let Some(c) = saved.remove(&scope(email, "")) {
                     state.cooldown_until = c.until;
@@ -523,7 +533,7 @@ impl AccountManager {
             state.last_failure_at = Some(super::now_iso());
             state.last_error = Some(format!("{model}: {kind}"));
         }
-        self.record_refusal(email);
+        self.apply_refusal(email);
     }
 
     pub(super) fn clear_model_failure(&mut self, email: &str, model: &str) {
@@ -531,14 +541,11 @@ impl AccountManager {
             r.cooling.remove(&scope(email, model));
         }
     }
-    pub(super) fn save_cooldowns(&self) {
-        let Some(router) = self
+    pub(super) fn cooldown_snapshot(&self) -> Option<Vec<u8>> {
+        let router = self
             .codex_router
             .as_ref()
-            .filter(|r| r.config.cooldown.save_cooldown_status)
-        else {
-            return;
-        };
+            .filter(|r| r.config.cooldown.save_cooldown_status)?;
         let now = unix_now();
         let global: BTreeMap<_, _> = self
             .accounts
@@ -561,17 +568,9 @@ impl AccountManager {
             .chain(global.iter())
             .filter(|(_, s)| s.until > now)
             .collect();
-        let dir = self.auth_dir.join("codex");
-        let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = std::fs::write(
-            &temp,
-            serde_json::to_vec(&data).expect("serializable cooldowns"),
-        )
-        .and_then(|()| std::fs::rename(&temp, dir.join("routing.cds")));
-        if let Err(error) = result {
-            tracing::warn!(%error,"saving Codex cooldowns failed");
-        }
+        Some(serde_json::to_vec(&data).expect("serializable cooldowns"))
     }
+
     pub(crate) fn routed(&mut self, q: &Route, plan: &mut Plan) -> Result<AccountResult, Duration> {
         let now = unix_now();
         let router = self.codex_router.as_mut().expect("Codex routing enabled");

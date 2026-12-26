@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
@@ -129,6 +130,7 @@ pub struct ResponsesStreamState {
     /// text each item has accumulated. The Anthropic path keys off explicit
     /// block events instead, so it leaves these untouched.
     created: bool,
+    chat_finish_status: Option<&'static str>,
     open_item: Option<ResponsesOpenItem>,
     message_text: String,
     reasoning_text: String,
@@ -156,6 +158,7 @@ impl ResponsesStreamState {
             tool_calls: BTreeMap::new(),
             usage: UsageData::default(),
             created: false,
+            chat_finish_status: None,
             open_item: None,
             message_text: String::new(),
             reasoning_text: String::new(),
@@ -249,10 +252,6 @@ struct ResponsesDrain {
     reasoning_out: String,
     tool_calls: BTreeMap<String, FunctionCall>,
     output_items: Vec<Value>,
-    completed_response: Option<Value>,
-    upstream_error: Option<String>,
-    status: String,
-    usage: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,27 +266,19 @@ enum BlockType {
 ///
 /// # Errors
 ///
-/// Returns an error when the chunks are not valid UTF-8.
+/// Returns an error when the combined stream is not valid UTF-8.
 pub fn parse_sse_events(chunks: &[&[u8]]) -> Result<Vec<(String, String)>> {
-    let mut buffer = String::new();
-    for chunk in chunks {
-        buffer.push_str(std::str::from_utf8(chunk)?);
-    }
-
-    let mut events = Vec::new();
-    while let Some((index, length)) = find_sse_separator(&buffer) {
-        let raw = buffer[..index].to_string();
-        buffer = buffer[index + length..].to_string();
-        if let Some(event) = parse_event(&raw) {
-            events.push(event);
-        }
-    }
-    if !buffer.trim().is_empty()
-        && let Some(event) = parse_event(&buffer)
-    {
-        events.push(event);
-    }
-    Ok(events)
+    let bytes = match chunks {
+        [chunk] => Cow::Borrowed(*chunk),
+        _ => Cow::Owned(chunks.concat()),
+    };
+    let text = std::str::from_utf8(&bytes)?;
+    let text = if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    };
+    Ok(text.split("\n\n").filter_map(parse_event).collect())
 }
 
 /// Drain complete SSE events from an incremental byte buffer.
@@ -363,13 +354,9 @@ pub(crate) fn observe_responses_sse(
     model: &str,
     mut observe: impl FnMut(&str, &Value),
 ) -> Result<Value> {
-    let events = parse_sse_events(chunks)?;
-    let mut drain = ResponsesDrain {
-        status: "completed".to_string(),
-        usage: json!({}),
-        ..ResponsesDrain::default()
-    };
-    for (event, raw) in events {
+    let mut drain = ResponsesDrain::default();
+    let mut terminal = None;
+    for (event, raw) in parse_sse_events(chunks)? {
         if raw == "[DONE]" {
             break;
         }
@@ -377,9 +364,39 @@ pub(crate) fn observe_responses_sse(
             continue;
         };
         observe(&event, &data);
-        update_responses_drain(&mut drain, &event, &data);
+        let event = match event.as_str() {
+            "message" | "" => data["type"].as_str().unwrap_or("message"),
+            name => name,
+        };
+        let response = data.get("response").unwrap_or(&data);
+        let error = [&response["error"], &data["error"]]
+            .into_iter()
+            .find(|error| !error.is_null());
+        if matches!(event, "response.failed" | "error")
+            || matches!(response["status"].as_str(), Some("failed" | "cancelled"))
+            || error.is_some()
+        {
+            let error = error.unwrap_or(&data);
+            let message = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .or_else(|| data["message"].as_str())
+                .unwrap_or("upstream error");
+            terminal = Some(responses_error(message));
+        } else if terminal.is_none() {
+            match event {
+                "response.completed" | "response.incomplete" | "response.done" => {
+                    terminal = Some(response_payload_from_drain(&drain, model, event, response));
+                }
+                _ => update_responses_drain(&mut drain, event, &data),
+            }
+        }
     }
-    Ok(response_payload_from_drain(&drain, model))
+    Ok(terminal.unwrap_or_else(|| responses_error("stream terminated before completion")))
+}
+
+fn responses_error(message: &str) -> Value {
+    json!({"error": {"message": message, "type": "upstream_error"}})
 }
 
 fn update_responses_drain(drain: &mut ResponsesDrain, event: &str, data: &Value) {
@@ -432,77 +449,71 @@ fn update_responses_drain(drain: &mut ResponsesDrain, event: &str, data: &Value)
             let item = data.get("item").unwrap_or(data);
             store_function_call(drain, drain_key(item, data), function_call_from_item(item));
         }
-        "response.completed" => {
-            let response = data.get("response").unwrap_or(data);
-            drain.completed_response = Some(response.clone());
-            drain.status = response
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("completed")
-                .to_string();
-            drain.usage = response
-                .get("usage")
-                .cloned()
-                .unwrap_or_else(|| drain.usage.clone());
-        }
-        "response.incomplete" => {
-            let response = data.get("response").unwrap_or(data);
-            drain.status = "incomplete".to_string();
-            drain.usage = response
-                .get("usage")
-                .cloned()
-                .unwrap_or_else(|| drain.usage.clone());
-        }
-        "response.failed" => {
-            let error = data.get("error").unwrap_or(&Value::Null);
-            drain.upstream_error = error
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| error.as_str().map(ToOwned::to_owned));
-        }
         _ => {}
     }
 }
 
-fn response_payload_from_drain(drain: &ResponsesDrain, model: &str) -> Value {
-    if let Some(completed_response) = &drain.completed_response {
-        let mut payload = completed_response.clone();
-        if payload.get("output").is_none_or(is_empty) {
-            set_value_field(
-                &mut payload,
-                "output",
-                Value::Array(output_from_drain(drain)),
-            );
-        }
-        if payload.get("output_text").is_none() && !drain.text_out.is_empty() {
-            set_value_field(
-                &mut payload,
-                "output_text",
-                Value::String(drain.text_out.clone()),
-            );
-        }
-        return payload;
-    }
-    if let Some(upstream_error) = &drain.upstream_error
-        && drain.text_out.is_empty()
-        && drain.reasoning_out.is_empty()
-        && drain.tool_calls.is_empty()
-        && drain.output_items.is_empty()
+fn response_payload_from_drain(
+    drain: &ResponsesDrain,
+    model: &str,
+    event: &str,
+    response: &Value,
+) -> Value {
+    let Some(mut payload) = response.as_object().cloned() else {
+        return responses_error("invalid terminal response");
+    };
+    if payload
+        .keys()
+        .all(|key| matches!(key.as_str(), "type" | "sequence_number"))
+        || payload
+            .get("status")
+            .is_some_and(|status| status != "completed" && status != "incomplete")
     {
-        return json!({"error": {"message": upstream_error, "type": "upstream_error"}});
+        return responses_error("invalid terminal response");
     }
+    if event == "response.incomplete" {
+        payload.insert("status".to_string(), json!("incomplete"));
+        payload
+            .entry("id")
+            .or_insert_with(|| json!(format!("resp_{}", uuid::Uuid::new_v4().simple())));
+        payload.entry("object").or_insert_with(|| json!("response"));
+        payload
+            .entry("created_at")
+            .or_insert_with(|| json!(chrono::Utc::now().timestamp()));
+        payload.entry("model").or_insert_with(|| json!(model));
+        payload.entry("usage").or_insert_with(|| json!({}));
+    }
+    if payload.get("output").is_none_or(is_empty) {
+        payload.insert("output".to_string(), Value::Array(output_from_drain(drain)));
+    } else if payload
+        .get("status")
+        .is_some_and(|status| status == "incomplete")
+        && !drain.text_out.is_empty()
+        && let Some(Value::Array(items)) = payload.get_mut("output")
+        && !items.iter().any(has_message_text)
+    {
+        items.push(drained_message(&drain.text_out));
+    }
+    if event == "response.incomplete" || !drain.text_out.is_empty() {
+        payload
+            .entry("output_text")
+            .or_insert_with(|| Value::String(drain.text_out.clone()));
+    }
+    Value::Object(payload)
+}
 
-    json!({
-        "id": format!("resp_{}", uuid::Uuid::new_v4().simple()),
-        "object": "response",
-        "created_at": chrono::Utc::now().timestamp(),
-        "status": drain.status,
-        "model": model,
-        "output": output_from_drain(drain),
-        "output_text": drain.text_out,
-        "usage": drain.usage
-    })
+fn has_message_text(item: &Value) -> bool {
+    item["type"] == "message"
+        && item["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(block["type"].as_str(), Some("output_text" | "text"))
+                    && block["text"].as_str().is_some_and(|text| !text.is_empty())
+            })
+        })
+}
+
+fn drained_message(text: &str) -> Value {
+    json!({"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]})
 }
 
 fn output_from_drain(drain: &ResponsesDrain) -> Vec<Value> {
@@ -514,11 +525,7 @@ fn output_from_drain(drain: &ResponsesDrain) -> Vec<Value> {
         }));
     }
     if !drain.text_out.is_empty() {
-        output.push(json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": drain.text_out}]
-        }));
+        output.push(drained_message(&drain.text_out));
     }
     output.extend(drain.tool_calls.values().map(|call| {
         json!({
@@ -568,12 +575,6 @@ fn value_to_key(value: &Value) -> String {
     value
         .as_str()
         .map_or_else(|| value.to_string(), ToOwned::to_owned)
-}
-
-fn set_value_field(target: &mut Value, key: &str, value: Value) {
-    if let Some(object) = target.as_object_mut() {
-        object.insert(key.to_string(), value);
-    }
 }
 
 #[must_use]
@@ -970,21 +971,23 @@ fn flush_chat_tool_calls(state: &mut AnthropicStreamState) -> Vec<String> {
     chunks
 }
 
-/// One Chat Completions stream chunk as Anthropic Messages events.
-///
-/// This dialect names no events and opens no message: every chunk arrives
-/// as a bare `data:` frame, so the first one is what emits `message_start`,
-/// and `finish_reason` is what ends it. Tool calls are keyed by the
-/// `index` the chunks carry, because their id and name arrive on the chunk
-/// that opens the call and the arguments trickle in after it.
+/// Translate a standalone Chat chunk, closing the response on its finish reason.
 #[must_use]
-/// A chat-upstream stream (grok build's relay, a configured endpoint) as the
-/// event stream a Responses client reads. Chat signals its end with a
-/// `finish_reason` chunk — that is where the items close and
-/// `response.completed` leaves; the `[DONE]` terminator is not forwarded to
-/// a Responses client.
-#[allow(clippy::too_many_lines)]
 pub fn chat_sse_to_responses(
+    data: &Value,
+    state: &mut ResponsesStreamState,
+    model: &str,
+) -> Vec<String> {
+    let mut chunks = chat_response_delta(data, state, model);
+    if state.chat_finish_status.is_some() {
+        chunks.extend(finish_chat_response(state, model));
+    }
+    chunks
+}
+
+/// The relay waits for late usage or an error before sending the terminal event.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn chat_response_delta(
     data: &Value,
     state: &mut ResponsesStreamState,
     model: &str,
@@ -1151,55 +1154,61 @@ pub fn chat_sse_to_responses(
     }
 
     if let Some(reason) = finish_reason {
-        close_open_item(state, &mut chunks);
-        // Tool-call items close with their final form; the arguments came in
-        // pieces, so the done events carry the whole call.
-        let done: Vec<(i64, i64)> = state
-            .tool_output_indexes
-            .iter()
-            .map(|(chat_index, output_index)| (*chat_index, *output_index))
-            .collect();
-        for (chat_index, output_index) in done {
-            if let Some(call) = state.tool_calls.get(&chat_index) {
-                let item = response_function_item(call);
-                chunks.push(sse(
-                    &json!({
-                        "type": "response.function_call_arguments.done",
-                        "output_index": output_index,
-                        "item": item
-                    }),
-                    Some("response.function_call_arguments.done"),
-                ));
-                chunks.push(sse(
-                    &json!({
-                        "type": "response.output_item.done",
-                        "output_index": output_index,
-                        "item": item
-                    }),
-                    Some("response.output_item.done"),
-                ));
-            }
-        }
-        let status = if reason == "length" {
+        state.chat_finish_status = Some(if reason == "length" {
             "incomplete"
         } else {
             "completed"
-        };
-        chunks.push(sse(
-            &json!({
-                "type": "response.completed",
-                "response": {
-                    "id": state.id,
-                    "object": "response",
-                    "created_at": chrono::Utc::now().timestamp(),
-                    "status": status,
-                    "model": model,
-                    "usage": responses_usage(&state.usage)
-                }
-            }),
-            Some("response.completed"),
-        ));
+        });
     }
+    chunks
+}
+
+pub(crate) fn finish_chat_response(state: &mut ResponsesStreamState, model: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let status = state.chat_finish_status.take().unwrap_or("completed");
+    close_open_item(state, &mut chunks);
+    // Tool-call items close with their final form; the arguments came in
+    // pieces, so the done events carry the whole call.
+    let done: Vec<(i64, i64)> = state
+        .tool_output_indexes
+        .iter()
+        .map(|(chat_index, output_index)| (*chat_index, *output_index))
+        .collect();
+    for (chat_index, output_index) in done {
+        if let Some(call) = state.tool_calls.get(&chat_index) {
+            let item = response_function_item(call);
+            chunks.push(sse(
+                &json!({
+                    "type": "response.function_call_arguments.done",
+                    "output_index": output_index,
+                    "item": item
+                }),
+                Some("response.function_call_arguments.done"),
+            ));
+            chunks.push(sse(
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": item
+                }),
+                Some("response.output_item.done"),
+            ));
+        }
+    }
+    chunks.push(sse(
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": state.id,
+                "object": "response",
+                "created_at": chrono::Utc::now().timestamp(),
+                "status": status,
+                "model": model,
+                "usage": responses_usage(&state.usage)
+            }
+        }),
+        Some("response.completed"),
+    ));
     chunks
 }
 
@@ -1745,13 +1754,6 @@ pub fn responses_sse_to_chat(
         )),
         _ => Vec::new(),
     }
-}
-
-fn find_sse_separator(buffer: &str) -> Option<(usize, usize)> {
-    ["\r\n\r\n", "\n\n", "\r\r"]
-        .into_iter()
-        .filter_map(|separator| buffer.find(separator).map(|index| (index, separator.len())))
-        .min_by_key(|(index, _)| *index)
 }
 
 fn find_sse_separator_bytes(buffer: &[u8]) -> Option<(usize, usize)> {
