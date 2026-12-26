@@ -1,6 +1,6 @@
 mod codex_ws;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -23,7 +23,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::accounts::{
-    AccountManager, RefreshPolicy, RefreshPolicyKind, ToggleError, ToggleOutcome,
+    AccountManager, RefreshPolicy, RefreshPolicyKind, RefreshSource, ToggleError, ToggleOutcome,
 };
 use crate::admin_report::{status_json, usage_json};
 use crate::cloaking_versions::{CliVersions, codex_release, effective, npm_latest};
@@ -39,8 +39,8 @@ use crate::oauth::{
 use crate::quota::{self, QuotaSnapshot};
 use crate::streaming::{
     AnthropicStreamState, AntigravityChunkState, ChatStreamState, ResponsesStreamState,
-    anthropic_sse_to_chat, anthropic_sse_to_responses, chat_sse_to_anthropic,
-    chat_sse_to_responses, cut_chat_stream, drain_complete_sse_events, finish_chat_stream,
+    anthropic_sse_to_chat, anthropic_sse_to_responses, chat_response_delta, chat_sse_to_anthropic,
+    cut_chat_stream, drain_complete_sse_events, finish_chat_response, finish_chat_stream,
     finish_sse_events, responses_sse_to_anthropic, responses_sse_to_chat, sse,
 };
 use crate::threads::{Stored, StreamingReply, ThreadLedger, Turn};
@@ -213,6 +213,16 @@ struct AccountManagers {
 }
 
 impl AccountManagers {
+    fn pool(&self, provider: &ProviderId) -> Option<&tokio::sync::Mutex<AccountManager>> {
+        Some(match provider.kind {
+            ProviderKind::Anthropic => &self.anthropic,
+            ProviderKind::Codex => &self.codex,
+            ProviderKind::Grok => &self.grok,
+            ProviderKind::Antigravity => &self.antigravity,
+            ProviderKind::Generic => self.generic.get(provider.id.as_ref())?,
+        })
+    }
+
     /// Every Pool with the Provider it serves, built-ins first.
     fn pools(&self) -> Vec<(ProviderId, &tokio::sync::Mutex<AccountManager>)> {
         let mut pools = vec![
@@ -1085,19 +1095,17 @@ async fn poll_quota(
             attempts.insert(key, Instant::now());
             // Refresh first: an idle account's OAuth token expires long before
             // its quota does, and a poll with a dead token answers 401.
-            let account = {
-                let mut guard = manager.lock().await;
-                if !guard.quota_due(&email, fresh_seconds, unix_now_seconds()) {
-                    continue;
-                }
-                if !matches!(guard.refresh_if_due(&email).await, Ok(true)) {
-                    tracing::debug!(provider = %provider,
-                        "quota poll could not refresh the account");
-                    continue;
-                }
-                guard.account(&email)
-            };
-            let Some(account) = account else {
+            if !manager
+                .lock()
+                .await
+                .quota_due(&email, fresh_seconds, unix_now_seconds())
+            {
+                continue;
+            }
+            let Ok(Some(account)) =
+                AccountManager::refreshed_account(manager, &email, RefreshSource::Background).await
+            else {
+                tracing::debug!(provider = %provider, "quota poll could not refresh the account");
                 continue;
             };
             if let Some(snapshot) = poll_quota_snapshot(&client, &provider, &config, &account).await
@@ -1343,37 +1351,16 @@ fn warn_unmatched_allow(catalog: &ModelCatalog, provider: &ProviderId) {
     }
 }
 
-/// An account for a background model fetch: refresh its token if due, then hand it back. The
-/// manager lock drops before the caller fetches, so the request path is never blocked on the
-/// model-list I/O.
 async fn catalog_account(state: &AppState, kind: ProviderKind) -> Option<AvailableAccount> {
-    match kind {
-        ProviderKind::Anthropic => {
-            let mut manager = state.account_managers.anthropic.lock().await;
-            let email = manager.next_account()?.token.email;
-            let _ = manager.refresh_if_due(&email).await;
-            manager.account(&email)
-        }
-        ProviderKind::Codex => {
-            let mut manager = state.account_managers.codex.lock().await;
-            let email = manager.next_account()?.token.email;
-            let _ = manager.refresh_if_due(&email).await;
-            manager.account(&email)
-        }
-        ProviderKind::Grok => {
-            let mut manager = state.account_managers.grok.lock().await;
-            let email = manager.next_account()?.token.email;
-            let _ = manager.refresh_if_due(&email).await;
-            manager.account(&email)
-        }
-        ProviderKind::Antigravity => {
-            let mut manager = state.account_managers.antigravity.lock().await;
-            let email = manager.next_account()?.token.email;
-            let _ = manager.refresh_if_due(&email).await;
-            manager.account(&email)
-        }
-        ProviderKind::Generic => None,
+    if kind == ProviderKind::Generic {
+        return None;
     }
+    let pool = state.account_managers.pool(&ProviderId::for_kind(kind))?;
+    let email = pool.lock().await.next_account()?.token.email;
+    AccountManager::refreshed_account(pool, &email, RefreshSource::Background)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// An account for a configured provider's model fetch: static keys never refresh.
@@ -1497,7 +1484,7 @@ async fn admin_usage(
         .into_iter()
         .flat_map(|(_, accounts)| accounts)
         .collect();
-    let peak = load_peak(&state.config.auth_dir).ok().flatten();
+    let peak = record_peak(&state.config.auth_dir, &snapshots);
     Json(usage_json(
         &snapshots,
         peak.as_ref(),
@@ -2025,11 +2012,10 @@ async fn count_tokens(State(state): State<AppState>, headers: HeaderMap, body: B
             if response.status.is_success() {
                 // Token counting bills no usage; the success still clears
                 // the account's failure streak.
-                record_provider_success(&state, provider.clone(), &account, None, &model).await;
+                record_provider_success(&state, &account, None, &model, None).await;
             } else {
                 record_provider_failure(
                     &state,
-                    provider.clone(),
                     &account,
                     response.status,
                     None,
@@ -2042,7 +2028,6 @@ async fn count_tokens(State(state): State<AppState>, headers: HeaderMap, body: B
         Err(error) => {
             record_provider_failure(
                 &state,
-                provider.clone(),
                 &account,
                 StatusCode::BAD_GATEWAY,
                 Some(&error_chain(&error)),
@@ -2141,6 +2126,7 @@ struct ResolvedRequest {
     provider: ProviderId,
     model: String,
     client_wants_stream: bool,
+    expected_choices: u64,
     /// Rotation's affinity key, which every upstream request carries too. Resolved once,
     /// before the attempt loop: the body does not change between attempts.
     conversation: String,
@@ -2194,6 +2180,11 @@ async fn resolve_route_request(
         routing,
         model,
         client_wants_stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        expected_choices: if route == RequestRoute::Chat {
+            body["n"].as_u64().unwrap_or(1).max(1)
+        } else {
+            1
+        },
         conversation,
         provider,
     })
@@ -2358,27 +2349,9 @@ async fn maker_pool(state: &AppState, kind: ProviderKind) -> MakerPool {
 }
 
 async fn provider_account_count(state: &AppState, provider: ProviderId) -> usize {
-    match provider.kind {
-        ProviderKind::Anthropic => state
-            .account_managers
-            .anthropic
-            .lock()
-            .await
-            .account_count(),
-        ProviderKind::Codex => state.account_managers.codex.lock().await.account_count(),
-        ProviderKind::Grok => state.account_managers.grok.lock().await.account_count(),
-        ProviderKind::Antigravity => state
-            .account_managers
-            .antigravity
-            .lock()
-            .await
-            .account_count(),
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return 0;
-            };
-            manager.lock().await.account_count()
-        }
+    match state.account_managers.pool(&provider) {
+        Some(pool) => pool.lock().await.account_count(),
+        None => 0,
     }
 }
 
@@ -2505,6 +2478,7 @@ async fn route_generic_chat_request(
                     account.provider.clone(),
                     route,
                     model,
+                    request.expected_choices,
                     accounting,
                     Arc::new(BTreeMap::new()),
                 )
@@ -2581,6 +2555,7 @@ async fn route_grok_request(
                     account.provider.clone(),
                     route,
                     model,
+                    request.expected_choices,
                     accounting,
                     Arc::new(BTreeMap::new()),
                 )
@@ -2666,6 +2641,7 @@ async fn route_antigravity_request(
                     account.provider.clone(),
                     route,
                     model,
+                    1,
                     accounting,
                     Arc::new(BTreeMap::new()),
                 )
@@ -2745,6 +2721,7 @@ async fn route_codex_request(
                     account.provider.clone(),
                     route,
                     model,
+                    1,
                     accounting,
                     Arc::new(BTreeMap::new()),
                 )
@@ -3026,7 +3003,15 @@ async fn anthropic_response(
                 model,
             )
             .await;
-            sse_upstream_response(response, provider, route, model, accounting, tool_reverse)
+            sse_upstream_response(
+                response,
+                provider,
+                route,
+                model,
+                1,
+                accounting,
+                tool_reverse,
+            )
         }
     }
 }
@@ -3147,7 +3132,7 @@ async fn stream_accounting(
             owed: Arc::new(AtomicBool::new(true)),
         })
     } else {
-        record_model_failure(state, provider, account, status, None, retry_hint, model).await;
+        record_model_failure(state, account, status, None, retry_hint, Some(model), None).await;
         None
     }
 }
@@ -3163,21 +3148,21 @@ async fn record_json_result(
     if response.status.is_success() {
         record_provider_success(
             state,
-            provider,
             account,
             usage_from_response(&response.body),
             model,
+            None,
         )
         .await;
     } else {
         record_model_failure(
             state,
-            provider,
             account,
             response.status,
             None,
             response.retry_hint,
-            model,
+            Some(model),
+            None,
         )
         .await;
     }
@@ -3191,7 +3176,6 @@ async fn upstream_failure_response(
 ) -> Response {
     record_provider_failure(
         state,
-        provider.clone(),
         account,
         StatusCode::BAD_GATEWAY,
         Some(&error_chain(error)),
@@ -3601,26 +3585,17 @@ async fn next_provider_account(
     provider: ProviderId,
     conversation: &str,
 ) -> Result<AvailableAccount, AppError> {
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return Err(AppError::provider(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("no available {provider} account; run login for {provider}"),
-                    "no_account_for_provider",
-                    provider,
-                ));
-            };
-            manager.lock().await
-        }
+    let Some(pool) = state.account_managers.pool(&provider) else {
+        return Err(AppError::provider(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("no available {provider} account; run login for {provider}"),
+            "no_account_for_provider",
+            provider,
+        ));
     };
-    let result = manager.account_for(conversation);
+    let result = pool.lock().await.account_for(conversation);
     finish_selection(
-        &mut manager,
+        pool,
         provider,
         conversation,
         result,
@@ -3692,8 +3667,9 @@ async fn profiled_account(
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
                 };
+                drop(manager);
                 return finish_selection(
-                    &mut manager,
+                    &state.account_managers.codex,
                     ProviderId::codex(),
                     conversation,
                     result,
@@ -3710,7 +3686,7 @@ async fn profiled_account(
 }
 
 async fn finish_selection(
-    manager: &mut AccountManager,
+    pool: &tokio::sync::Mutex<AccountManager>,
     provider: ProviderId,
     conversation: &str,
     result: crate::accounts::AccountResult,
@@ -3731,31 +3707,28 @@ async fn finish_selection(
     let email = account.token.email.clone();
     // Dispatch counts nothing: the call that records this request's
     // outcome is the call that counts it (ADR-0015).
-    match manager.refresh_if_due(&email).await {
-        Ok(true) => {}
-        Ok(false) => {
-            // The outcome is already recorded: `refresh_if_due` reaches
-            // here only after `record_refresh_exhausted`, which settled
-            // the attempt and set the 24-hour reauth cooldown. Recording a
-            // failure here would collapse that cooldown to seconds and
-            // overwrite the operator's "re-run login" message.
-            return Err(AppError::provider(
-                StatusCode::BAD_GATEWAY,
-                format!("failed to refresh {provider} account; re-run login for {provider}"),
-                "token_refresh_failed",
-                provider,
-            ));
-        }
-        Err(error) => {
-            manager.record_failure(&email, "auth", Some(&error_chain(&error)), None);
-            return Err(AppError::provider(
-                StatusCode::BAD_GATEWAY,
-                format!("failed to refresh {provider} account: {error}"),
-                "token_refresh_failed",
-                provider,
-            ));
-        }
-    }
+    let account =
+        match AccountManager::refreshed_account(pool, &email, RefreshSource::Request).await {
+            Ok(Some(account)) => account,
+            Ok(None) => {
+                // A rejected refresh has already settled the attempt. A removed or
+                // disabled account must not be sent using the stale selection.
+                return Err(AppError::provider(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to refresh {provider} account; re-run login for {provider}"),
+                    "token_refresh_failed",
+                    provider,
+                ));
+            }
+            Err(error) => {
+                return Err(AppError::provider(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to refresh {provider} account: {error}"),
+                    "token_refresh_failed",
+                    provider,
+                ));
+            }
+        };
     // One line per Rotation decision, and the only one that says which account a
     // conversation landed on and why. `debug: off` keeps it out of the
     // default log; `RUST_LOG=pengepul=debug` turns it on for exactly this
@@ -3773,7 +3746,7 @@ async fn finish_selection(
         affinity = result.affinity.as_str(),
         "account selected"
     );
-    Ok(manager.account(&email).unwrap_or(account))
+    Ok(account)
 }
 
 /// Take the cache counts out of the input count, for the dialects that report them
@@ -3812,22 +3785,14 @@ fn separate_cache_from_input(usage: &mut UsageData) {
 /// here.
 async fn record_provider_success(
     state: &AppState,
-    provider: ProviderId,
     account: &AvailableAccount,
     usage: Option<UsageData>,
     model: &str,
+    stream: Option<&StreamAccounting>,
 ) {
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return;
-            };
-            manager.lock().await
-        }
+    let provider = &account.provider;
+    let Some(pool) = state.account_managers.pool(provider) else {
+        return;
     };
     let usage = usage.map(|mut usage| {
         if provider.kind != ProviderKind::Anthropic {
@@ -3853,7 +3818,13 @@ async fn record_provider_success(
             "upstream usage"
         );
     }
-    manager.record_success(account.token.email.as_str(), usage.as_ref(), model);
+    AccountManager::record_outcome(pool, |manager| {
+        manager.apply_success(&account.token.email, usage.as_ref(), model);
+        if let Some(stream) = stream {
+            stream.settle();
+        }
+    })
+    .await;
 }
 
 /// Count a routing refusal against the account Rotation handed it to, without
@@ -3863,19 +3834,10 @@ async fn record_provider_refusal(
     provider: &ProviderId,
     account: &AvailableAccount,
 ) {
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return;
-            };
-            manager.lock().await
-        }
-    };
-    manager.record_refusal(account.token.email.as_str());
+    if let Some(pool) = state.account_managers.pool(provider) {
+        AccountManager::record_outcome(pool, |manager| manager.apply_refusal(&account.token.email))
+            .await;
+    }
 }
 
 /// Book a response's quota headers onto the account that served it, on a
@@ -3890,17 +3852,8 @@ async fn record_provider_quota(
     let Some(quota) = quota else {
         return;
     };
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return;
-            };
-            manager.lock().await
-        }
+    let Some(pool) = state.account_managers.pool(provider) else {
+        return;
     };
     // One line per observation, and the only place the numbers appear in the
     // log. A window that moved is what an operator correlates with a 429.
@@ -3915,7 +3868,7 @@ async fn record_provider_quota(
             .join(","),
         "upstream quota"
     );
-    manager.record_quota(account.token.email.as_str(), quota);
+    pool.lock().await.record_quota(&account.token.email, quota);
 }
 
 /// Put an account on the billing cooldown without counting a second
@@ -3927,19 +3880,12 @@ async fn record_billing_cooldown(
     account: &AvailableAccount,
     detail: &str,
 ) {
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return;
-            };
-            manager.lock().await
-        }
-    };
-    manager.record_billing_cooldown(account.token.email.as_str(), detail);
+    if let Some(pool) = state.account_managers.pool(provider) {
+        AccountManager::record_outcome(pool, |manager| {
+            manager.apply_billing_cooldown(&account.token.email, detail);
+        })
+        .await;
+    }
 }
 
 /// An upstream error's whole source chain, for the operator-facing `lastError`.
@@ -3961,90 +3907,52 @@ fn error_chain(error: &anyhow::Error) -> String {
 
 async fn record_model_failure(
     state: &AppState,
-    provider: ProviderId,
     account: &AvailableAccount,
     status: StatusCode,
     detail: Option<&str>,
     hint: Option<Duration>,
-    model: &str,
+    model: Option<&str>,
+    stream: Option<&StreamAccounting>,
 ) {
-    if provider.kind == ProviderKind::Codex
-        && state.config.codex_routing.is_some()
-        && matches!(status.as_u16(),401..=404|408|429|500..=599)
-    {
-        let kind = match status.as_u16() {
-            402 => "billing",
-            404 => "unsupported",
-            _ => classify_status(status),
-        };
-        let hint = hint.filter(|_| matches!(status.as_u16(), 404 | 429 | 503));
-        state
-            .account_managers
-            .codex
-            .lock()
-            .await
-            .codex_model_failure(&account.token.email, model, kind, hint);
-    } else {
-        record_provider_failure(state, provider, account, status, detail, hint).await;
-    }
+    let provider = &account.provider;
+    let Some(pool) = state.account_managers.pool(provider) else {
+        return;
+    };
+    let email = &account.token.email;
+    let hint = hint.filter(|_| matches!(status.as_u16(), 429 | 503));
+    AccountManager::record_outcome(pool, |manager| {
+        if let Some(model) = model
+            && provider.kind == ProviderKind::Codex
+            && state.config.codex_routing.is_some()
+            && matches!(status.as_u16(), 401..=403 | 408 | 429 | 500..=599)
+        {
+            let kind = if status == StatusCode::PAYMENT_REQUIRED {
+                "billing"
+            } else {
+                classify_status(status)
+            };
+            manager.codex_model_failure(email, model, kind, hint);
+        } else if matches!(status.as_u16(), 400 | 402 | 404) {
+            // Billing may add a cooldown later, but it must not count a second outcome.
+            manager.apply_refusal(email);
+        } else {
+            manager.apply_failure(email, classify_status(status), detail, hint);
+        }
+        if let Some(stream) = stream {
+            stream.settle();
+        }
+    })
+    .await;
 }
 
-/// Count a failed request against its account. A 429 or 503 that carried a Retry hint cools
-/// the account for the longer of the hint and its backoff; any other status's hint is ignored.
 async fn record_provider_failure(
     state: &AppState,
-    provider: ProviderId,
     account: &AvailableAccount,
     status: StatusCode,
     detail: Option<&str>,
     retry_hint: Option<Duration>,
 ) {
-    // 400/402/404 by themselves say nothing about account health — a malformed request
-    // is the client's fault, a 404 is the upstream refusing a model or path it does not
-    // have (ADR-0034), and a drained balance is recorded by the failover path with the
-    // billing kind instead. Recording both would count the failure twice, widening one
-    // request's cooldown. The request still happened, though: count it as a refusal so
-    // it reaches an outcome without touching the account's health.
-    if matches!(status.as_u16(), 400 | 402 | 404) {
-        // The request reached an outcome here. If the body turns out to be
-        // billing-scoped, the failover path adds the cooldown without
-        // recording a second outcome (`record_billing_cooldown`).
-        record_provider_refusal(state, &provider, account).await;
-        return;
-    }
-    let retry_hint = retry_hint.filter(|_| matches!(status.as_u16(), 429 | 503));
-    record_provider_failure_kind(
-        state,
-        provider,
-        account,
-        classify_status(status),
-        detail,
-        retry_hint,
-    )
-    .await;
-}
-
-async fn record_provider_failure_kind(
-    state: &AppState,
-    provider: ProviderId,
-    account: &AvailableAccount,
-    kind: &'static str,
-    detail: Option<&str>,
-    retry_hint: Option<Duration>,
-) {
-    let mut manager = match provider.kind {
-        ProviderKind::Anthropic => state.account_managers.anthropic.lock().await,
-        ProviderKind::Codex => state.account_managers.codex.lock().await,
-        ProviderKind::Grok => state.account_managers.grok.lock().await,
-        ProviderKind::Antigravity => state.account_managers.antigravity.lock().await,
-        ProviderKind::Generic => {
-            let Some(manager) = state.account_managers.generic.get(provider.id.as_ref()) else {
-                return;
-            };
-            manager.lock().await
-        }
-    };
-    manager.record_failure(account.token.email.as_str(), kind, detail, retry_hint);
+    record_model_failure(state, account, status, detail, retry_hint, None, None).await;
 }
 
 fn no_account_message(
@@ -4230,6 +4138,7 @@ fn sse_upstream_response(
     provider: ProviderId,
     route: RequestRoute,
     model: &str,
+    expected_choices: u64,
     accounting: Option<StreamAccounting>,
     tool_reverse: Arc<BTreeMap<String, String>>,
 ) -> Response {
@@ -4239,6 +4148,7 @@ fn sse_upstream_response(
             provider.clone(),
             route,
             model.to_string(),
+            expected_choices,
             accounting,
             tool_reverse,
         )
@@ -4287,6 +4197,8 @@ struct SseStreamStates {
     anthropic: AnthropicStreamState,
     antigravity: AntigravityChunkState,
     usage: crate::types::UsageData,
+    expected_choices: u64,
+    finished_choices: BTreeSet<u64>,
     completed: bool,
     /// The message of an in-band error frame the upstream sent, which ends the
     /// stream as a failure.
@@ -4296,13 +4208,15 @@ struct SseStreamStates {
 }
 
 impl SseStreamStates {
-    fn new(model: &str) -> Self {
+    fn new(model: &str, expected_choices: u64) -> Self {
         Self {
             chat: ChatStreamState::new(model),
             responses: ResponsesStreamState::new(model),
             anthropic: AnthropicStreamState::new(model),
             antigravity: AntigravityChunkState::new(model),
             usage: crate::types::UsageData::default(),
+            expected_choices,
+            finished_choices: BTreeSet::new(),
             completed: false,
             stream_error: None,
             refusal_next_index: 0,
@@ -4324,17 +4238,22 @@ fn translated_sse_event(
     raw: &str,
     tool_reverse: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    update_stream_usage(
-        provider,
-        event,
-        raw,
-        &mut states.usage,
-        &mut states.completed,
-    );
-    if provider.kind == ProviderKind::Antigravity
-        && let Some(message) = antigravity_stream_error_message(raw)
-    {
+    if states.stream_error.is_some() {
+        return Vec::new();
+    }
+    if let Err(data) = update_stream_usage(provider, event, raw, states) {
+        let error = data.get("error").filter(|e| !e.is_null()).unwrap_or(&data);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), ToString::to_string);
+        let chunks = if route == RequestRoute::Chat && provider.kind != ProviderKind::Antigravity {
+            vec![sse(&data, passthrough_event(event))]
+        } else {
+            stream_error_event(error, &message, route)
+        };
         states.stream_error = Some(message);
+        return chunks;
     }
     forward_refusal_event(
         provider,
@@ -4365,12 +4284,13 @@ fn transformed_sse_stream(
     provider: ProviderId,
     route: RequestRoute,
     model: String,
+    expected_choices: u64,
     accounting: Option<StreamAccounting>,
     tool_reverse: Arc<BTreeMap<String, String>>,
 ) -> UpstreamSseStream {
     Box::pin(try_stream! {
         let mut buffer = Vec::new();
-        let mut states = SseStreamStates::new(&model);
+        let mut states = SseStreamStates::new(&model, expected_choices);
 
         while let Some(chunk) = input.next().await {
             let chunk = match chunk {
@@ -4436,12 +4356,20 @@ fn transformed_sse_stream(
             // A reply the upstream finished — a `finish_reason`, or `[DONE]`
             // alone — closes as a turn; one it cut ends in an error event, as a
             // cut Chat stream ends without `[DONE]`.
-            let tail = if states.completed || states.anthropic.chat_finished() {
+            let tail = if states.completed {
                 finish_chat_stream(&mut states.anthropic)
             } else {
                 cut_chat_stream(&mut states.anthropic)
             };
             for chunk in tail {
+                yield Bytes::from(chunk);
+            }
+        }
+        if route == RequestRoute::Responses
+            && matches!(provider.kind, ProviderKind::Grok | ProviderKind::Antigravity)
+            && states.completed && states.stream_error.is_none()
+        {
+            for chunk in finish_chat_response(&mut states.responses, &model) {
                 yield Bytes::from(chunk);
             }
         }
@@ -4470,13 +4398,12 @@ fn transformed_sse_stream(
 
 async fn record_stream_success(accounting: Option<&StreamAccounting>, usage: &UsageData) {
     if let Some(accounting) = accounting {
-        accounting.settle();
         record_provider_success(
             &accounting.state,
-            accounting.provider.clone(),
             &accounting.account,
             Some(usage.clone()),
             &accounting.model,
+            Some(accounting),
         )
         .await;
     }
@@ -4484,15 +4411,14 @@ async fn record_stream_success(accounting: Option<&StreamAccounting>, usage: &Us
 
 async fn record_stream_failure(accounting: Option<&StreamAccounting>, detail: &str) {
     if let Some(accounting) = accounting {
-        accounting.settle();
         record_model_failure(
             &accounting.state,
-            accounting.provider.clone(),
             &accounting.account,
             StatusCode::BAD_GATEWAY,
             Some(detail),
             None,
-            &accounting.model,
+            Some(&accounting.model),
+            Some(accounting),
         )
         .await;
     }
@@ -4502,25 +4428,54 @@ fn update_stream_usage(
     provider: &ProviderId,
     event: &str,
     raw: &str,
-    usage: &mut UsageData,
-    completed: &mut bool,
-) {
+    states: &mut SseStreamStates,
+) -> Result<(), Value> {
+    let usage = &mut states.usage;
+    let completed = &mut states.completed;
+    let chat_upstream = matches!(
+        provider.kind,
+        ProviderKind::Generic | ProviderKind::Grok | ProviderKind::Antigravity
+    );
+    if chat_upstream && event == "error" {
+        return Err(serde_json::from_str(raw).unwrap_or_else(|_| json!({"message": raw})));
+    }
     if raw == "[DONE]" {
         *completed = true;
-        return;
+        return Ok(());
     }
     let Ok(data) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return Ok(());
     };
+    if chat_upstream && !data["error"].is_null() {
+        return Err(data);
+    }
     match provider.kind {
         ProviderKind::Anthropic => update_anthropic_stream_usage(event, &data, usage, completed),
         ProviderKind::Codex => update_codex_stream_usage(event, &data, usage, completed),
         // Grok rides the generic path: it streams Chat Completions chunks,
         // and servers that opt into usage carry it on a late chunk (often
         // the last before [DONE]) in the same shape as the streamed body.
-        ProviderKind::Grok | ProviderKind::Generic => update_generic_stream_usage(&data, usage),
+        ProviderKind::Grok | ProviderKind::Generic => {
+            for choice in data["choices"].as_array().into_iter().flatten() {
+                if choice["finish_reason"].as_str().is_none_or(str::is_empty) {
+                    continue;
+                }
+                if states.expected_choices == 1 {
+                    *completed = true;
+                } else if let Some(index) = choice["index"]
+                    .as_u64()
+                    .filter(|i| *i < states.expected_choices)
+                {
+                    states.finished_choices.insert(index);
+                    *completed |=
+                        u64::try_from(states.finished_choices.len()) == Ok(states.expected_choices);
+                }
+            }
+            update_generic_stream_usage(&data, usage);
+        }
         ProviderKind::Antigravity => update_antigravity_stream_usage(&data, usage, completed),
     }
+    Ok(())
 }
 
 fn update_antigravity_stream_usage(data: &Value, usage: &mut UsageData, completed: &mut bool) {
@@ -4711,9 +4666,7 @@ fn transform_sse_event(
             | (ProviderKind::Codex, RequestRoute::Responses) => {
                 vec!["data: [DONE]\n\n".to_string()]
             }
-            // A Responses client's stream already closed with
-            // response.completed (the finish_reason chunk); the chat
-            // terminator itself is not part of its dialect.
+            // Responses gets one terminal event after all usage and errors.
             (ProviderKind::Grok | ProviderKind::Antigravity, RequestRoute::Responses) => Vec::new(),
             // Chat Completions clients — generic upstreams included — end
             // their stream with [DONE]; dropping it hangs parsers that wait
@@ -4763,7 +4716,7 @@ fn transform_sse_event(
         ),
         (ProviderKind::Grok, RequestRoute::Responses) => parsed.map_or_else(
             |_| Vec::new(),
-            |data| chat_sse_to_responses(&data, responses_state, model),
+            |data| chat_response_delta(&data, responses_state, model),
         ),
         // A generic endpoint answers in Chat Completions, so a Chat client
         // reads its stream unchanged. Grok streams the same dialect; its
@@ -4782,9 +4735,6 @@ fn transform_sse_event(
         (ProviderKind::Antigravity, _) => parsed.map_or_else(
             |_| Vec::new(),
             |data| {
-                if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
-                    return antigravity_error_event(error, route);
-                }
                 let gemini = data.get("response").cloned().unwrap_or(data);
                 antigravity_state
                     .chunk(&gemini)
@@ -4802,7 +4752,7 @@ fn transform_sse_event(
                         }
                         RequestRoute::Messages => chat_sse_to_anthropic(&chunk, anthropic_state),
                         RequestRoute::Responses => {
-                            chat_sse_to_responses(&chunk, responses_state, model)
+                            chat_response_delta(&chunk, responses_state, model)
                         }
                     })
             },
@@ -4814,25 +4764,9 @@ fn transform_sse_event(
     }
 }
 
-/// The message of an in-band error frame, `data: {"error": {...}}`.
-fn antigravity_stream_error_message(raw: &str) -> Option<String> {
-    let data = serde_json::from_str::<Value>(raw).ok()?;
-    let error = data.get("error").filter(|error| !error.is_null())?;
-    Some(
-        error
-            .get("message")
-            .and_then(Value::as_str)
-            .map_or_else(|| error.to_string(), ToString::to_string),
-    )
-}
-
 /// An in-band upstream error in the client's dialect: a data frame carrying
 /// `error` for Chat, and the `error` event Messages and Responses define.
-fn antigravity_error_event(error: &Value, route: RequestRoute) -> Vec<String> {
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .map_or_else(|| error.to_string(), ToString::to_string);
+fn stream_error_event(error: &Value, message: &str, route: RequestRoute) -> Vec<String> {
     let code = error.get("status").cloned().unwrap_or(Value::Null);
     match route {
         RequestRoute::Chat => vec![sse(
@@ -5451,7 +5385,8 @@ fn decode_upstream_body(
             |error| {
                 json!({
                     "error": {
-                        "message": format!("failed to parse upstream event stream: {error}")
+                        "message": format!("failed to parse upstream event stream: {error}"),
+                        "type": "upstream_error"
                     }
                 })
             },
@@ -5959,6 +5894,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_in_a_buffered_event_stream_is_an_upstream_failure() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "text/event-stream".parse().unwrap());
+        let body = decode_upstream_body(
+            &headers,
+            b"event: response.completed\ndata: \xff\n\n",
+            "model",
+            |_, _| {},
+        );
+        assert!(is_decoded_upstream_error(&body));
+    }
+
+    #[test]
     fn decode_upstream_body_flags_event_stream_failures() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -6090,6 +6038,223 @@ mod tests {
             recorded.contains("Connection reset by peer (os error 104)"),
             "the distinguishing cause was dropped, which is the bug: {recorded}"
         );
+    }
+
+    #[test]
+    fn pending_usage_write_does_not_hold_the_pool_or_lose_a_later_outcome() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let login = token("a", "valid", "2099-01-01T00:00:00Z");
+            save_token(tmp.path(), &login).unwrap();
+            save_token(tmp.path(), &token("b", "expired", "2000-01-01T00:00:00Z")).unwrap();
+            let state = test_state(tmp.path(), Arc::new(CapturingUpstream::default()));
+            let pool = &state.account_managers.anthropic;
+            let mut accounts = AccountManager::new(
+                tmp.path().into(),
+                login.provider.clone(),
+                BTreeMap::new(),
+                crate::config::RotationMode::Priority,
+                |_| {
+                    Box::pin(async {
+                        Err(crate::types::RefreshTokenExhaustedError::new(
+                            "invalid_grant",
+                            None,
+                            None,
+                        )
+                        .into())
+                    })
+                },
+                RefreshPolicy::default(),
+            );
+            accounts.load().unwrap();
+            *pool.lock().await = accounts;
+            let account = pool.lock().await.account("a").unwrap();
+            // Hold the only blocking worker while a second selection and a refresh run.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let mut first = Box::pin(super::record_provider_success(
+                &state, &account, None, "model", None,
+            ));
+            assert!(
+                futures_util::poll!(&mut first).is_pending(),
+                "usage was written on the runtime thread"
+            );
+            assert!(
+                pool.try_lock()
+                    .unwrap()
+                    .account_for("second")
+                    .account
+                    .is_some()
+            );
+            drop(first);
+            let mut second = Box::pin(AccountManager::refreshed_account(
+                pool,
+                "b",
+                super::RefreshSource::Background,
+            ));
+            assert!(
+                futures_util::poll!(&mut second).is_pending(),
+                "refresh failure bypassed the ordered writer"
+            );
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            assert!(second.await.unwrap().is_none());
+            let restored = manager(tmp.path(), login.provider).snapshots();
+            assert_eq!(restored[0]["totalSuccesses"], 1);
+            assert_eq!(restored[1]["totalFailures"], 1);
+        });
+    }
+
+    fn refreshing_pool(dir: &std::path::Path) -> (AppState, Arc<tokio::sync::Notify>) {
+        save_token(dir, &token("a", "expired", "2000-01-01T00:00:00Z")).unwrap();
+        save_token(dir, &token("b", "valid", "2099-01-01T00:00:00Z")).unwrap();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let waiting = resume.clone();
+        let mut pool = AccountManager::new(
+            dir.into(),
+            ProviderId::anthropic(),
+            BTreeMap::new(),
+            crate::config::RotationMode::RoundRobin,
+            move |refresh| {
+                assert_eq!(refresh, "expired-refresh");
+                let waiting = waiting.clone();
+                Box::pin(async move {
+                    waiting.notified().await;
+                    Ok(token("a", "new", "2099-01-01T00:00:00Z"))
+                })
+            },
+            RefreshPolicy::default(),
+        );
+        pool.load().unwrap();
+        let mut state = test_state(dir, Arc::new(CapturingUpstream::default()));
+        Arc::get_mut(&mut state.account_managers).unwrap().anthropic =
+            tokio::sync::Mutex::new(pool);
+        (state, resume)
+    }
+
+    #[tokio::test]
+    async fn refresh_waits_only_for_the_same_account_and_reuses_its_new_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, resume) = refreshing_pool(tmp.path());
+        let select = |key| super::next_provider_account(&state, ProviderId::anthropic(), key);
+        let mut first = Box::pin(select("one"));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut same = Box::pin(select("one"));
+        assert!(futures_util::poll!(&mut same).is_pending());
+        let other = tokio::time::timeout(std::time::Duration::from_secs(1), select("two"))
+            .await
+            .expect("refresh for a blocked b")
+            .unwrap();
+        assert_eq!(other.token.email, "b");
+        resume.notify_one();
+        assert_eq!(first.await.unwrap().token.access_token, "new");
+        let reused = tokio::time::timeout(std::time::Duration::from_secs(1), same)
+            .await
+            .expect("a second refresh was started")
+            .unwrap();
+        assert_eq!(reused.token.access_token, "new");
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_hands_the_exchange_to_the_first_waiter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, resume) = refreshing_pool(tmp.path());
+        let select = || super::next_provider_account(&state, ProviderId::anthropic(), "one");
+        let mut leader = Box::pin(select());
+        let mut first = Box::pin(select());
+        let mut second = Box::pin(select());
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(leader);
+        resume.notify_one();
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("queued callers did not resume the refresh");
+        assert_eq!(first.unwrap().token.access_token, "new");
+        assert_eq!(second.unwrap().token.access_token, "new");
+    }
+
+    #[test]
+    fn a_delayed_refresh_failure_does_not_cool_a_replacement_login() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            save_token(tmp.path(), &token("a", "expired", "2000-01-01T00:00:00Z")).unwrap();
+            save_token(tmp.path(), &token("b", "valid", "2099-01-01T00:00:00Z")).unwrap();
+            let state = test_state(tmp.path(), Arc::new(CapturingUpstream::default()));
+            let pool = &state.account_managers.anthropic;
+            let sibling = pool.lock().await.account("b").unwrap();
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let mut write = Box::pin(super::record_provider_refusal(
+                &state,
+                &sibling.provider,
+                &sibling,
+            ));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            let mut selection = Box::pin(super::next_provider_account(
+                &state,
+                ProviderId::anthropic(),
+                "one",
+            ));
+            assert!(futures_util::poll!(&mut selection).is_pending());
+            save_token(tmp.path(), &token("a", "login", "2099-01-01T00:00:00Z")).unwrap();
+            pool.lock().await.reload().unwrap();
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            write.await;
+            assert!(selection.await.is_err());
+            let row = &pool.lock().await.snapshots()[0];
+            assert_eq!(row["totalFailures"], 1);
+            assert_eq!(row["failureCount"], 0);
+            assert_eq!(row["available"], true);
+            assert!(row["lastError"].is_null());
+        });
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_cannot_overwrite_a_new_login_or_reactivate_a_disabled_account() {
+        for disable in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (state, resume) = refreshing_pool(tmp.path());
+            let mut refresh = Box::pin(super::catalog_account(&state, ProviderKind::Anthropic));
+            assert!(futures_util::poll!(&mut refresh).is_pending());
+            {
+                let mut pool = state
+                    .account_managers
+                    .anthropic
+                    .try_lock()
+                    .expect("catalog refresh held the pool lock");
+                if disable {
+                    pool.disable("a").unwrap();
+                } else {
+                    save_token(tmp.path(), &token("a", "login", "2099-01-01T00:00:00Z")).unwrap();
+                    pool.reload().unwrap();
+                }
+            }
+            resume.notify_one();
+            let result = refresh.await;
+            let tokens =
+                crate::tokens::load_all_tokens(tmp.path(), Some(&ProviderId::anthropic())).unwrap();
+            let saved = tokens.iter().find(|t| t.email == "a");
+            if disable {
+                assert!(result.is_none());
+                assert!(saved.is_none());
+            } else {
+                assert_eq!(saved.unwrap().access_token, "login");
+                assert_eq!(result.unwrap().token.access_token, "login");
+            }
+        }
     }
 
     #[tokio::test]
@@ -7344,6 +7509,51 @@ mod tests {
             >::new())),
             catalog: Arc::new(StdRwLock::new(ModelCatalog::default())),
             started_at: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stream_waiting_to_record_still_counts_one_refusal() {
+        use futures_util::StreamExt;
+
+        for event in ["message_stop", "message_start"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let token = token("a@example.com", "a", "2099-01-01T00:00:00Z");
+            save_token(tmp.path(), &token).expect("save token");
+            let state = test_state(tmp.path(), Arc::new(CapturingUpstream::default()));
+            let pool = &state.account_managers.anthropic;
+            let account = pool.lock().await.account(&token.email).expect("account");
+            let accounting = super::stream_accounting(
+                &state,
+                token.provider.clone(),
+                &account,
+                StatusCode::OK,
+                None,
+                None,
+                "model",
+            )
+            .await;
+            let frame = axum::body::Bytes::from(format!("event: {event}\ndata: {{}}\n\n"));
+            let mut stream = super::transformed_sse_stream(
+                Box::pin(futures_util::stream::iter([Ok(frame)])),
+                token.provider,
+                RequestRoute::Messages,
+                "model".into(),
+                1,
+                accounting,
+                Arc::new(BTreeMap::new()),
+            );
+            stream.next().await.expect("frame").expect("ok");
+            // The input is exhausted: only the success or failure recorder can block.
+            let guard = pool.lock().await;
+            assert!(futures_util::poll!(stream.next()).is_pending());
+            drop(stream);
+            tokio::task::yield_now().await;
+            drop(guard);
+            let snapshot = &pool.lock().await.snapshots()[0];
+            assert_eq!(snapshot["totalRequests"], 1, "{event}");
+            assert_eq!(snapshot["totalFailures"], 1, "{event}");
+            assert_eq!(snapshot["available"], true, "{event}");
         }
     }
 

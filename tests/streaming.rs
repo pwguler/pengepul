@@ -33,6 +33,36 @@ fn sse_parser_handles_crlf_and_preserves_data_spacing() {
 }
 
 #[test]
+fn sse_parser_handles_mixed_line_endings_and_unterminated_tail() {
+    let events = parse_sse_events(&[
+        b": ping\r\revent: first\rdata: one\rdata:  two\r\r",
+        b"data: three\n\r\nevent: last\r\ndata: four\r\n\rdata: five",
+    ])
+    .expect("parse events");
+
+    assert_eq!(
+        events,
+        [
+            ("first".to_string(), "one\n two".to_string()),
+            ("message".to_string(), "three".to_string()),
+            ("last".to_string(), "four".to_string()),
+            ("message".to_string(), "five".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn sse_parser_accepts_chunk_boundaries_inside_utf8_and_crlf() {
+    let bytes = "event: delta\r\ndata: café\r\n\r\n".as_bytes();
+    let chunks = bytes.chunks(1).collect::<Vec<_>>();
+    assert_eq!(
+        parse_sse_events(&chunks).expect("valid UTF-8 stream"),
+        [("delta".to_string(), "café".to_string())]
+    );
+    assert!(parse_sse_events(&[b"data: \xc3", b"\n\n"]).is_err());
+}
+
+#[test]
 fn responses_stream_to_anthropic_switches_content_blocks() {
     let mut state = AnthropicStreamState::new("gpt-5");
     let mut chunks = Vec::new();
@@ -504,6 +534,128 @@ fn responses_sse_to_payload_exposes_upstream_error_without_content() {
         payload["error"],
         json!({"message": "model overloaded", "type": "upstream_error"})
     );
+}
+
+#[test]
+fn responses_sse_to_payload_rejects_streams_without_a_valid_terminal() {
+    for stream in [
+        "",
+        "data: [DONE]\n\n",
+        "event: response.output_text.delta\ndata: {\"delta\":\"cut\"}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{\"}\n\ndata: [DONE]\n\n",
+        "event: response.completed\ndata: {\"response\":",
+        "event: response.completed\ndata: {\"response\":null}",
+        "event: response.completed\ndata: {}",
+        r#"data: {"type":"response.completed","sequence_number":3}"#,
+        "event: response.done\ndata: {\"response\":{\"status\":\"failed\"}}",
+        "event: response.done\ndata: {\"response\":{\"status\":\"in_progress\"}}",
+        "event: response.failed\ndata: {}",
+    ] {
+        let body = responses_sse_to_payload(&[stream.as_bytes()], "gpt-5").unwrap();
+        assert_eq!(
+            body["error"]["type"], "upstream_error",
+            "{stream:?}: {body}"
+        );
+        assert!(body.get("status").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn responses_sse_to_payload_accepts_flat_terminal_with_incomplete_status() {
+    let body = responses_sse_to_payload(
+        &[b"event: response.completed\ndata: {\"status\":\"incomplete\",\"id\":\"resp_3\"}"],
+        "gpt-5",
+    )
+    .unwrap();
+    assert_eq!(body["id"], "resp_3");
+    assert_eq!(body["status"], "incomplete");
+}
+
+#[test]
+fn responses_sse_to_payload_failure_overrides_partial_output() {
+    let partial = concat!(
+        "event: response.output_text.delta\ndata: {\"delta\":\"cut\"}\n\n",
+        "event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\"}}\n\n"
+    );
+    for failure in [
+        "event: response.failed\ndata: {\"response\":{\"error\":{\"message\":\"overloaded\"}}}",
+        "event: response.failed\ndata: {\"error\":\"overloaded\"}",
+        "event: error\ndata: {\"message\":\"overloaded\"}",
+        "event: error\ndata: {\"message\":\"overloaded\"}\n\nevent: response.completed\ndata: {\"status\":\"completed\"}",
+        r#"data: {"type":"response.failed","error":{"message":"overloaded"}}"#,
+        r#"data: {"error":{"message":"overloaded"}}"#,
+        r#"data: {"type":"response.done","response":{"status":"failed","error":{"message":"overloaded"}}}"#,
+    ] {
+        let body = responses_sse_to_payload(&[partial.as_bytes(), failure.as_bytes()], "gpt-5")
+            .expect("decode failure");
+        assert_eq!(
+            body,
+            json!({"error": {"message": "overloaded", "type": "upstream_error"}}),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn responses_sse_to_payload_preserves_incomplete_response_and_partial_text() {
+    let body = responses_sse_to_payload(
+        &[concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n",
+            "event: response.incomplete\n",
+            r#"data: {"response":{"id":"resp_cut","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":7}}}"#
+        )
+        .as_bytes()],
+        "gpt-5",
+    )
+    .unwrap();
+    assert_eq!(body["status"], "incomplete");
+    assert_eq!(body["id"], "resp_cut");
+    assert_eq!(body["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(body["usage"]["output_tokens"], 7);
+    assert_eq!(body["output_text"], "partial");
+}
+
+#[test]
+fn partial_text_survives_incomplete_output_with_reasoning_exactly_once() {
+    use pengepul::translate::{responses_to_anthropic_message, responses_to_chat_completion};
+
+    for has_text in [false, true] {
+        let mut output = vec![json!({"type":"reasoning","summary":[{"text":"thinking"}]})];
+        if has_text {
+            output.push(
+                json!({"type":"message","content":[{"type":"output_text","text":"partial"}]}),
+            );
+        }
+        let raw = format!(
+            "event: response.output_text.delta\ndata: {{\"delta\":\"partial\"}}\n\nevent: response.incomplete\ndata: {}\n\n",
+            json!({"response":{"id":"cut","output":output}})
+        );
+        let body = responses_sse_to_payload(&[raw.as_bytes()], "gpt-5").unwrap();
+        let chat = responses_to_chat_completion(&body, "gpt-5");
+        assert_eq!(chat["choices"][0]["message"]["content"], "partial");
+        let message = responses_to_anthropic_message(&body, "gpt-5");
+        assert_eq!(
+            message["content"],
+            json!([{"type":"thinking","thinking":"thinking"},{"type":"text","text":"partial"}])
+        );
+        assert_eq!(message["stop_reason"], "max_tokens");
+    }
+}
+
+#[test]
+fn responses_sse_to_payload_recognizes_data_only_events_and_done() {
+    let body = responses_sse_to_payload(
+        &[concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            r#"data: {"type":"response.done","response":{"id":"resp_2","status":"completed","error":null,"output":[{"id":"msg_2"}]}}"#
+        )
+        .as_bytes()],
+        "gpt-5",
+    )
+    .unwrap();
+    assert_eq!(body["id"], "resp_2");
+    assert_eq!(body["output_text"], "ok");
+    assert_eq!(body["output"], json!([{"id":"msg_2"}]));
 }
 
 #[test]

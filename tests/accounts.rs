@@ -2731,6 +2731,79 @@ async fn a_request_in_flight_on_a_disabled_account_is_still_counted() {
     assert_ne!(next, held);
 }
 
+#[test]
+fn in_flight_outcomes_survive_credential_removal_on_reload() {
+    let tmp = tempdir().expect("tempdir");
+    let token = static_token("k@example.com");
+    let path = save_token(tmp.path(), &token).expect("save token");
+    let usage_path = pool_dir(tmp.path()).join("usage.json");
+    let mut manager = never_refresh_manager(tmp.path().to_path_buf());
+    manager.load().expect("load");
+    let served = manager.account_for("served").expect_account();
+    let failed = manager.account_for("failed").expect_account();
+    let refused = manager.account_for("refused").expect_account();
+    fs::remove_file(&path).expect("remove token");
+    manager.reload().expect("reload without credential");
+    assert!(manager.account(&served).is_none());
+    assert_eq!(record(&mut manager, &served)["totalRequests"], 0);
+
+    let usage = UsageData {
+        input_tokens: 33,
+        output_tokens: 120,
+        cache_creation_input_tokens: 7,
+        cache_creation_1h_input_tokens: 5,
+        cache_read_input_tokens: 4,
+        reasoning_output_tokens: 13,
+    };
+    manager.record_success(&served, Some(&usage), "model-a");
+    let after_success = persisted(&usage_path);
+    manager.record_failure(&failed, "upstream", Some("boom"), None);
+    let after_failure = persisted(&usage_path);
+    manager.record_refusal(&refused);
+
+    let removed = record(&mut manager, &served);
+    assert_eq!(removed["totalRequests"], 3);
+    assert_eq!(removed["totalSuccesses"], 1);
+    assert_eq!(removed["totalFailures"], 2);
+    assert_eq!(after_success[&served]["total_requests"], 1);
+    assert_eq!(after_failure[&failed]["total_requests"], 2);
+    assert!(removed["lastSuccessAt"].is_string());
+    assert_eq!(removed["totalInputTokens"], 33);
+    assert_eq!(removed["totalOutputTokens"], 120);
+    assert_eq!(removed["totalCacheCreationInputTokens"], 7);
+    assert_eq!(removed["totalCacheCreation1hInputTokens"], 5);
+    assert_eq!(removed["totalCacheReadInputTokens"], 4);
+    assert_eq!(removed["totalReasoningOutputTokens"], 13);
+    let day = &removed["days"][0];
+    assert_eq!(day["requests"], 3);
+    assert_eq!(day["successes"], 1);
+    assert_eq!(day["failures"], 2);
+    assert_eq!(day["inputTokens"], 33);
+    let model = &removed["models"][0];
+    assert_eq!(model["model"], "model-a");
+    assert_eq!(model["successes"], 1);
+    assert_eq!(model["outputTokens"], 120);
+    assert_eq!(removed["available"], false);
+    assert_eq!(removed["failureCount"], 0);
+    assert_eq!(removed["cooldownUntil"], 0.0);
+    assert!(removed["lastError"].is_null());
+    assert!(removed["lastFailureAt"].is_null());
+    assert!(manager.account_for("served").account.is_none());
+    assert!(!path.exists());
+
+    let mut rebuilt = never_refresh_manager(tmp.path().to_path_buf());
+    rebuilt.load().expect("restart without credential");
+    assert_eq!(record(&mut rebuilt, &served), removed);
+    save_token(tmp.path(), &token).expect("re-add token");
+    rebuilt.reload().expect("reload with credential");
+    assert_eq!(rebuilt.account_for("next").expect_account(), served);
+    rebuilt.record_success(&served, Some(&usage), "model-a");
+    let resumed = record(&mut rebuilt, &served);
+    assert_eq!(resumed["totalRequests"], 4);
+    assert_eq!(resumed["totalInputTokens"], 66);
+    assert_eq!(resumed["models"][0]["successes"], 2);
+}
+
 trait ExpectAccount {
     fn expect_account(self) -> String;
 }
